@@ -2,6 +2,7 @@
 
     python tools/prep_assets.py wallpaper <image> [WxH]   -> assets/farm.png at screen size (default: this screen)
     python tools/prep_assets.py sheep <character sheet>    -> assets/sheep/*.png, one file per frame and direction
+    python tools/prep_assets.py props <props image>        -> assets/props/{trough,rack}_{0,1,2}.png (empty/some/full)
 
 The sheep sheet is cut by the cell boxes in CELLS below (pixel boxes on the 1376x768 sheet). Each cell's beige
 background and grid lines are flood-filled away from the cell edge, stopping at the sprite's dark outline, then the
@@ -129,6 +130,51 @@ def build_sheep(sheet_path):
     print(f"wrote {count} frames to {os.path.join(ASSETS, 'sheep')}")
 
 
+# Prop boxes on the 1376x768 props image (x0, y0, x1, y1); the art there is already 1x pixel art with hard alpha.
+PROPS = {"trough": (285, 370, 336, 420), "rack": (336, 370, 372, 410)}
+
+
+def is_fill(kind, p):
+    """The water surface (cool grey) or the hay (warm and light): what empties out as the stock runs down."""
+    r, g, b = p[:3]
+    lum = (r * 299 + g * 587 + b * 114) // 1000
+    return r - b < 15 and lum > 70 if kind == "trough" else r - b > 60 and lum > 110
+
+
+def prop_levels(kind, full):
+    """[empty, some, full]: fill pixels take the prop's darkest tone; 'some' keeps only the lower half of the fill."""
+    px = full.load()
+    fill = [(x, y) for y in range(full.height) for x in range(full.width) if px[x, y][3] and is_fill(kind, px[x, y])]
+    dark = min((px[x, y] for y in range(full.height) for x in range(full.width) if px[x, y][3]), key=lambda c: sum(c[:3]))
+    mid = sorted(y for _, y in fill)[len(fill) // 2]
+    out = []
+    for keep in (lambda y: False, lambda y: y >= mid):
+        im = full.copy()
+        for x, y in fill:
+            if not keep(y):
+                im.putpixel((x, y), dark)
+        out.append(im)
+    return out + [full]
+
+
+def build_props(src):
+    sheet = Image.open(src).convert("RGBA")
+    os.makedirs(os.path.join(ASSETS, "props"), exist_ok=True)
+    for kind, box in PROPS.items():
+        im = sheet.crop(box)
+        im = im.crop(im.getbbox())
+        alpha = im.getchannel("A").point(lambda a: 255 if a >= 128 else 0)
+        im = im.convert("RGB").quantize(16, method=Image.MEDIANCUT, dither=Image.NONE).convert("RGBA")
+        im.putalpha(alpha)
+        for level, lv in enumerate(prop_levels(kind, im)):
+            lv.resize((lv.width * 2, lv.height * 2), Image.NEAREST).save(os.path.join(ASSETS, "props", f"{kind}_{level}.png"))
+        if kind == "trough":  # art.WATER must be this, the driver counts it to see a filled trough
+            px = im.load()
+            water = [px[x, y][:3] for y in range(im.height) for x in range(im.width) if px[x, y][3] and is_fill(kind, px[x, y])]
+            print("commonest water tone: #%02x%02x%02x" % max(set(water), key=water.count))
+    print(f"wrote 6 props to {os.path.join(ASSETS, 'props')}")
+
+
 def build_wallpaper(src, size=None):
     if size is None:
         import ctypes
@@ -153,5 +199,7 @@ if __name__ == "__main__":
         build_wallpaper(src, tuple(int(v) for v in sys.argv[3].split("x")) if len(sys.argv) > 3 else None)
     elif what == "sheep":
         build_sheep(src)
+    elif what == "props":
+        build_props(src)
     else:
         sys.exit(__doc__)
