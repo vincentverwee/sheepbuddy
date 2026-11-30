@@ -1,14 +1,13 @@
 """Sheep Buddy art: the hand-made farm wallpaper and sheep from assets/, plus a tiny pixel-art renderer
-for the rest (dogs, sign, troughs, hay racks).
+for the rest (dogs, sign). Troughs and hay racks are PNGs too.
 
-Sheep and wallpaper are built from assets/source/ by tools/prep_assets.py. The code-drawn props follow the
+Sheep, props and wallpaper are built from assets/source/ by tools/prep_assets.py. The code-drawn props follow the
 same golden-hour look: lit from the right, flat tone bands blended by a checkerboard halftone, and a darker
 edge of each shape's own colour instead of a black outline. 1 art pixel = SCALE screen pixels.
 """
 import json
 import math
 import os
-import random
 import tkinter as tk
 
 SCALE = 2
@@ -18,13 +17,9 @@ EDGE = "#140d0a"  # what outlines are darkened toward
 
 # Colour ramps, dark -> light.
 WOOD = ("#2e1a0c", "#4f321a", "#704a24", "#8f6432", "#b8854a")
-STRAW = ("#5e4a20", "#8a6a30", "#b08a42", "#d4ad5c", "#ecd08a")
-WATER_R = ("#22384c", "#33506a", "#4f7392", "#7fa3bf", "#b8d2e0")
-STONE = ("#2a231d", "#3f362b", "#5a4f40", "#75694f", "#94866a", "#b4a483")
-STONE_LIT = ("#5e4430", "#8a6444", "#b4875a", "#d4a46c", "#ecc48c")
 SPRITE_SHADOW = "#3e4014"
 
-WATER = WATER_R[2]  # the driver looks for this tone in a filled trough
+WATER = "#534f4c"  # the driver looks for this tone in a filled trough (printed by prep_assets.py props)
 
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 WALLPAPER = os.path.join(ASSETS, "farm.png")
@@ -253,99 +248,16 @@ def flock_frames():
     return frames
 
 
-# ---------- stone water trough and hay rack ----------
+# ---------- water trough and hay rack ----------
 
-TROUGH_W, TROUGH_H = 44, 26
-TROUGH_CLICK = (20, 17)  # on the stone front
-FEEDER_W, FEEDER_H = 40, 36
-FEEDER_CLICK = (20, 24)
-
-
-def _stone_texture(x, y, base_t, rnd_tone):
-    """Rough rubble stonework: courses of uneven stones, each its own tone, with dark gaps."""
-    course = y // 4
-    width = 5 + (course * 7) % 5  # every course has its own stone length...
-    xo = x + (course * 11) % width  # ...and offset, so the joints never line up into a brick grid
-    stone = xo // width + course * 31
-    t = base_t + 1.6 * rnd_tone[stone % len(rnd_tone)]
-    if y % 4 == 0 or xo % width == 0:
-        t -= 0.35  # gaps between the stones
-    elif y % 4 == 1 and xo % width not in (1, width - 1):
-        t += 0.12  # each stone's top catches the light
-    return t
-
-
-def draw_trough(level):
-    """A stone trough seen from the front-left; its right end catches the sun. level 0/1/2."""
-    p = Pix(TROUGH_W, TROUGH_H)
-    rnd = random.Random(3)
-    tones = [rnd.uniform(-0.08, 0.08) for _ in range(9)]
-    x0, x1, top, rim, base = 2, 35, 6, 11, 22
-    for y in range(rim, base + 1):  # front face, in shade
-        for x in range(x0, x1 + 1):
-            p.put(x, y, pick(STONE, _stone_texture(x, y, 0.45 - 0.15 * (y > base - 2), tones), x, y))
-    for y in range(top - 2, base + 1):  # right end face, lit gold by the low sun
-        for x in range(x1 + 1, x1 + 7):
-            if y >= top - 2 + (x - x1) * 0 and y <= base - (x - x1) // 3:
-                p.put(x, y, pick(STONE_LIT, _stone_texture(x, y, 0.55, tones), x, y))
-    for y in range(top, rim):  # rim (top faces are bright)
-        for x in range(x0, x1 + 3):
-            if not (x0 + 3 <= x <= x1 - 2 and top + 1 <= y <= rim - 1):
-                p.put(x, y, pick(STONE, 0.85 - 0.05 * (y - top), x, y))
-    for y in range(top + 1, rim):  # inside
-        for x in range(x0 + 3, x1 - 1):
-            p.put(x, y, STONE[1])
-    wtop = {2: top + 1, 1: top + 3}.get(level)
-    if wtop:
-        for y in range(wtop, rim):
-            for x in range(x0 + 3, x1 - 1):
-                p.put(x, y, pick(WATER_R, 0.4 + 0.12 * (y - wtop) + (0.25 if x > x1 - 10 else 0), x, y))
-        for x, y in ((x1 - 6, wtop), (x1 - 5, wtop), (x1 - 9, wtop + 1), (12, wtop + 1)):
-            p.put(x, y, WATER_R[4])  # sun glints
-    else:
-        for x in (14, 15, 24):
-            p.put(x, rim - 1, WATER_R[1])
-    for x in range(x0 + 1, x1 + 6, 3):  # moss at the foot
-        p.put(x, base, "#4a5a1c")
-    p.outline()
-    p.shadow(18, base + 1.5, 21, 2.2)
-    return p
-
-
-def draw_feeder(level):
-    """Wooden V-shaped hay rack on splayed legs. level 0 = empty, 1 = some, 2 = full."""
-    p = Pix(FEEDER_W, FEEDER_H)
-    rnd = random.Random(5)
-    for lx, dx in ((6, -3), (10, -1), (30, 1), (34, 3)):  # splayed legs
-        p.line(lx, 22, lx + dx, 34, WOOD[1])
-        p.line(lx + 1, 22, lx + 1 + dx, 34, WOOD[3])
-    if level:  # hay heaped in the V, poking out between the slats
-        top = 2 if level == 2 else 10
-        p.ellipse(20, (top + 21) / 2 + 1, 15, (21 - top) / 2 + 1, STRAW, wobble=0.22, seed=2, jitter=0.15, rnd=rnd)
-        for _ in range(60 if level == 2 else 25):
-            x, y = rnd.randint(5, 35), rnd.randint(top - 1, 20)
-            dx, dy = rnd.choice(((1, -1), (-1, -1), (1, 0), (0, -1), (-1, 1)))
-            col = STRAW[rnd.choice((0, 3, 4))]
-            for k in range(rnd.randint(2, 4)):
-                p.put(x + dx * k, y + dy * k, col)
-    for k in range(9):  # front slats, leaning out to make the V
-        x = 6 + k * 3.5
-        lean = (x - 20) / 6
-        p.line(round(x - lean), 5, round(x), 22, WOOD[2] if k % 2 else WOOD[3])
-    for x0, x1, y, ramp_t in ((2, 38, 4, 0.75), (8, 32, 22, 0.5)):  # top and bottom rails
-        for x in range(x0, x1 + 1):
-            p.put(x, y, pick(WOOD, ramp_t + 0.15 * (x > 28), x, y))
-            p.put(x, y + 1, WOOD[1])
-    for x, y0 in ((2, 4), (38, 4)):  # end posts
-        p.line(x, y0, x + (6 if x < 20 else -6), 22, WOOD[3])
-    p.outline()
-    p.shadow(17, 34.5, 18, 2.0)
-    return p
+def _props(kind):
+    """[empty, some, full] from assets/props/ (built by tools/prep_assets.py)."""
+    return [tk.PhotoImage(file=os.path.join(ASSETS, "props", f"{kind}_{level}.png")) for level in range(3)]
 
 
 def trough_images():
-    return [draw_trough(level).image() for level in range(3)]
+    return _props("trough")
 
 
 def feeder_images():
-    return [draw_feeder(level).image() for level in range(3)]
+    return _props("rack")

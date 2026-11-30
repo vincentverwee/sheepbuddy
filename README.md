@@ -16,6 +16,6 @@ A little Highland sheep farm on your Windows desktop. The farm is your wallpaper
   - `layout.json` says where the meadow starts and where the troughs, racks and sign stand.
   - `source/` keeps the original pictures.
 
-  To rebuild after changing a picture: `python tools/prep_assets.py wallpaper assets/source/wallpaper.png` and `python tools/prep_assets.py sheep assets/source/sheep_sheet.png`. This needs Pillow; the app itself doesn't. Dogs, troughs, racks and the sign are still drawn in `art.py`.
+  To rebuild after changing a picture: `python tools/prep_assets.py wallpaper assets/source/wallpaper.png`, `python tools/prep_assets.py sheep assets/source/sheep_sheet.png` and `python tools/prep_assets.py props assets/source/props.png`. This needs Pillow; the app itself doesn't. Dogs and the sign are still drawn in `art.py`.
 - **Black sheep:** about 1 lamb in 10 is born black (half of them, if the mother is black). Black fleeces sell for 20 coins.
 - **Tests:** `python -m unittest test_sheep`
