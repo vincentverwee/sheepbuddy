@@ -24,7 +24,13 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, "assets")
 
-SHEETS = {"p": "sheet_poses2.jpg", "w": "sheet_walks.jpg", "a": "sheet_actions.jpg"}  # in assets/source/
+SHEETS = {"p": "sheet_poses2.jpg", "w": "sheet_walks.jpg", "a": "sheet_actions.jpg",
+          "l": "sheet_lifted.jpg"}  # in assets/source/
+LEFT = {"l"}  # sheets painted facing left: mirrored on cutting, so every pose faces right
+# Sheets painted bigger and more rendered than the rest: blurred down to the others' brush size and given the
+# tones of the same kind's standing frame (see `restyle`).
+RENDERED = {"l"}
+RESTYLE_BLUR = 0.5  # px of blur per 1x the sheet is painted bigger than the standing frame's sheet
 # (kind, pose) -> frames as (sheet, row, col), picked from `cells`. All face right; left is mirrored.
 POSES = {
     ("ram", "stand"): [("p", 0, 0)],
@@ -47,10 +53,14 @@ POSES = {
     ("lamb", "hop"): [("p", 4, 0), ("p", 4, 2)],
     ("lamb", "lie"): [("p", 4, 3)],
     ("lamb", "front"): [("p", 4, 6)],
+    ("ram", "lifted"): [("l", 1, 0)],  # held up by the user's cursor
+    ("ewe", "lifted"): [("l", 1, 1)],
+    ("lamb", "lifted"): [("l", 0, 0)],
 }
 # Sheets are painted at different sizes: each (sheet, kind) has a standing-ish reference frame scaled to HEIGHT.
 REFS = {("p", "ram"): (0, 0), ("w", "ram"): (0, 0), ("a", "ram"): (0, 0), ("a", "ewe"): (2, 0),
-        ("p", "lamb"): (4, 9), ("w", "lamb"): (2, 0)}
+        ("p", "lamb"): (4, 9), ("w", "lamb"): (2, 0),
+        ("l", "ram"): (1, 0), ("l", "ewe"): (1, 1), ("l", "lamb"): (0, 0)}  # no standing frame: lifted ~ standing height
 HEIGHT = {"ram": 124, "ewe": 100, "lamb": 84}  # screen px, hooves to top of the head/horns
 FEATHER = 0.8  # screen px: how softly the outline fades out
 GRASS_FADE = 0.16  # bottom fraction of a sheep that fades into the grass, as if standing in it...
@@ -58,7 +68,7 @@ POSE_FADE = {"lie": 0.4}  # ...more for a sheep lying down, sunk into the grass
 GRASS_FLOOR = 0.4  # ...down to this much opacity at the hooves...
 GRASS = np.array([170, 159, 64], float)  # ...while taking on the meadow's colour (its median in the pasture band),
 # so where a sheep stands in front of another, its legs look hidden by grass rather than see-through
-AIRBORNE = {"hop", "buck", "jump"}  # feet off the ground: no fade
+AIRBORNE = {"hop", "buck", "jump", "lifted"}  # feet off the ground: no fade
 # The look: every frame's wool colour is matched to LOOK_REF's, so all sheets read as one flock, then given punch.
 LOOK_REF = ("ram", "stand")
 CONTRAST = 1.12  # 1 = as painted
@@ -123,7 +133,7 @@ def no_eyes(cell, alpha):
 def cut(rgb, paper, box):
     """RGBA float sprite: paper and the painted ground shadow get soft alpha by their distance from paper."""
     x0, y0, x1, y1 = box
-    cell = rgb[y0:y1, x0:x1]
+    cell = rgb[y0:y1, x0:x1].copy()  # no_eyes paints into it: never into the sheet, or a second cut differs
     d = paper_distance(cell, paper)
     alpha = np.clip((d - SOFT) / (HARD - SOFT), 0, 1)
     # The painted shadow (neutral mid grey around the feet) would turn into a solid grey disc: drop it.
@@ -149,6 +159,22 @@ def cut(rgb, paper, box):
     a = np.maximum(alpha, 0.05)[..., None]
     cell = np.clip((cell - paper * (1 - a)) / a, 0, 255)  # a soft edge pixel is sheep * a + paper * (1 - a)
     return np.dstack([cell, alpha])
+
+
+def restyle(sp, ref, blur):
+    """Make a more detailed sprite read like `ref`: soften fine strokes, then remap its brightness so it has the
+    same spread of tones as `ref` (keeping each pixel's hue), with the dark face and legs turned neutral charcoal."""
+    a = sp[..., 3]
+    _, (iy, ix) = ndimage.distance_transform_edt(~(a > 0.5), return_indices=True)
+    rgb = sp[iy, ix, :3]  # filled outside, so the blur doesn't pull paper into the edge
+    rgb = np.dstack([ndimage.gaussian_filter(rgb[..., i], blur) for i in range(3)])
+    lum = rgb @ [0.299, 0.587, 0.114]
+    q = np.linspace(0, 100, 101)
+    new = np.interp(lum, np.percentile(lum[a > 0.9], q), np.percentile((ref[..., :3] @ [0.299, 0.587, 0.114])[ref[..., 3] > 0.9], q))
+    rgb = rgb * (new / np.maximum(lum, 1))[..., None]
+    grey = np.clip((120 - new) / 40, 0, 1)[..., None]  # 1 at the darkest: no brown tint on faces and legs
+    rgb = rgb * (1 - grey) + new[..., None] * grey
+    return np.dstack([np.clip(rgb, 0, 255), a])
 
 
 def finish(sprite, scale):
@@ -250,25 +276,31 @@ def build_cells(sheet_path, out):
 def build_sheep(src_dir):
     sheets = {k: load(os.path.join(src_dir, f)) for k, f in SHEETS.items()}
 
-    def sprite(key, r, c):
-        rgb, paper, rows = sheets[key]
-        return cut(rgb, paper, rows[r][c])
-
     def height(sp):
         ys = np.nonzero((sp[..., 3] >= 0.5).any(1))[0]
         return ys[-1] - ys[0] + 1
 
-    scale = {(k, kind): HEIGHT[kind] / height(sprite(k, r, c)) for (k, kind), (r, c) in REFS.items()}
+    def sprite(key, r, c, kind):
+        rgb, paper, rows = sheets[key]
+        sp = cut(rgb, paper, rows[r][c])
+        if key in LEFT:
+            sp = sp[:, ::-1]
+        if key in RENDERED:
+            ref = sprite(*POSES[(kind, "stand")][0], kind)
+            sp = restyle(sp, ref, RESTYLE_BLUR * height(sp) / height(ref))
+        return sp
+
+    scale = {(k, kind): HEIGHT[kind] / height(sprite(k, r, c, kind)) for (k, kind), (r, c) in REFS.items()}
     out_dir = os.path.join(ASSETS, "sheep")
     os.makedirs(out_dir, exist_ok=True)
     for f in os.listdir(out_dir):
         os.remove(os.path.join(out_dir, f))
     k, r, c = POSES[LOOK_REF][0]
-    ref = wool_stats(finish(sprite(k, r, c), scale[(k, LOOK_REF[0])]))
+    ref = wool_stats(finish(sprite(k, r, c, LOOK_REF[0]), scale[(k, LOOK_REF[0])]))
     ref = (ref[0] + [WARMTH, WARMTH * 0.3, -WARMTH], ref[1])
     index, pixels = [], []
     for (kind, pose), cells in POSES.items():
-        frames = [finish(sprite(k, r, c), scale[(k, kind)]) for k, r, c in cells]
+        frames = [finish(sprite(k, r, c, kind), scale[(k, kind)]) for k, r, c in cells]
         for i, im in enumerate(pad(frames)):
             im = punchy(match_wool(im, ref))
             if pose not in AIRBORNE:

@@ -41,6 +41,8 @@ ROUTINES = {
 }
 JUMP = {"ram": "buck", "ewe": "jump", "lamb": "hop"}  # the feet-off-the-ground pose a clicked sheep jumps with
 TICK_MS = 50
+DEPTH = 0.08  # size change from the pasture's middle line to its back/front edge: smaller going back, bigger coming forward
+DEPTH_STEP = 0.02  # sizes are quantised so each frame is resampled at most once per step
 
 
 def read_pack(path=PACK):
@@ -54,6 +56,20 @@ def read_pack(path=PACK):
         frames[(kind, pose, i, d)] = (w, h, pixels[at:at + w * h * 4])
         at += w * h * 4
     return frames
+
+
+def resample(w, h, bgra, scale):
+    """Nearest-neighbour resize of BGRA bytes; keeps premultiplied alpha valid."""
+    nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+    cols = [min(w - 1, int(x / scale)) * 4 for x in range(nw)]
+    rows = []
+    for y in range(nh):
+        src = bgra[min(h - 1, int(y / scale)) * w * 4:]
+        rows.append(b"".join(src[c:c + 4] for c in cols))
+    return nw, nh, b"".join(rows)
+
+
+assert resample(2, 2, bytes(range(16)), 2.0)[2][:8] == bytes([0, 1, 2, 3, 0, 1, 2, 3])
 
 
 def inside(poly, x, y):
@@ -157,13 +173,16 @@ class Sheep:
         self.steps, self.now = [step("stand", random.uniform(0.5, 4))], None
         self.elapsed, self.travel, self.span = 0.0, 0.0, 1.0
         self.shown, self.placed = None, None
+        self.held, self.press = False, None  # carried by the cursor; where the mouse went down
         top = tk.Toplevel(farm.root)
         top.title("Sheep")  # the driver finds sheep by this title
         top.overrideredirect(True)
         self.hwnd = pin_to_desktop(top)
         ex = user32.GetWindowLongW(self.hwnd, -20)  # GWL_EXSTYLE: per-pixel alpha, no taskbar button, no focus
         user32.SetWindowLongW(self.hwnd, -20, ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
-        top.bind("<Button-1>", lambda e: self.poke())  # see-through pixels let clicks through to the desktop
+        top.bind("<ButtonPress-1>", self.grab)  # see-through pixels let clicks through to the desktop
+        top.bind("<B1-Motion>", self.carry)  # Tk keeps sending these to this window while the button is down
+        top.bind("<ButtonRelease-1>", self.drop)
         top.bind("<Button-3>", farm.menu)
 
     def pace(self, k=1.0):
@@ -171,6 +190,8 @@ class Sheep:
 
     # --- the step queue ---
     def tick(self, dt):
+        if self.held:
+            return self.draw(step("lifted"))
         if self.now is None:
             if not self.steps:
                 self.choose()
@@ -215,7 +236,8 @@ class Sheep:
             oy = -st["hop"] * math.sin(math.pi * k)
         if st["shake"]:
             ox = st["shake"] * (1 if int(self.elapsed * 8) % 2 else -1)
-        image = self.farm.frames[(self.kind, pose, frame, self.dir)]
+        depth_y = self.farm.ref_y if self.held else self.y  # feet y, so a hop doesn't resize; carried = natural size
+        image = self.farm.frame((self.kind, pose, frame, self.dir), depth_y)
         pos = (round(self.x + ox), round(self.y + oy))
         if image is self.shown and pos == self.placed:
             return  # nothing changed: skip the window update
@@ -301,8 +323,29 @@ class Sheep:
 
     def poke(self):
         """Clicked: a startled little jump on the spot."""
-        self.farm.bubble(self.x, self.y - self.size - 12, "Baa!", 1500)
         self.steps = [step(JUMP[self.kind], 0.6, hop=0.2 * self.size), step("stand", 1.5)]
+        self.now = None
+
+    # --- picking up: drag to carry, let go to drop; a click without dragging still pokes ---
+    def grab(self, e):
+        self.press = (e.x_root, e.y_root)
+
+    def carry(self, e):
+        if not self.held and (self.press is None or math.hypot(e.x_root - self.press[0], e.y_root - self.press[1]) < 6):
+            return
+        self.held, self.steps, self.now = True, [], None
+        # hand on the back, feet dangling below
+        self.x, self.y = e.x_root - self.farm.area[0], e.y_root - self.farm.area[1] + 0.7 * self.size
+        self.draw(step("lifted"))
+
+    def drop(self, e):
+        self.press = None
+        if not self.held:
+            return self.poke()
+        self.held = False
+        land = self.farm.clamp(self.x, self.y)
+        settle = step("shake", 1.0, shake=2) if "shake" in self.count else step(JUMP[self.kind], 0.5, hop=0.1 * self.size)
+        self.steps = [step("lifted", move=land, speed=6 * self.size), settle, step("stand", 1.5)]
         self.now = None
 
     def step_to(self, tx, ty, dist):
@@ -333,7 +376,11 @@ class Farm:
         l, t, r, b = self.area
         self.w, self.h = r - l, b - t  # sheep positions are in work-area coordinates
 
-        self.frames = {key: Frame(*f) for key, f in read_pack().items()}
+        self.raw = read_pack()
+        self.frames = {key: Frame(*f) for key, f in self.raw.items()}
+        self.scaled = {}
+        ys = [p[1] for p in self.pasture]
+        self.ref_y, self.half_depth = (min(ys) + max(ys)) / 2, (max(ys) - min(ys)) / 2 or 1
         self.counts = {}
         for kind, pose, _, d in self.frames:
             if d == 1:
@@ -367,6 +414,15 @@ class Farm:
             self.save()
         set_wallpaper(WALLPAPER)
 
+    def frame(self, key, y):
+        """The frame for a sheep with its feet at y, sized by depth (built once per size step)."""
+        level = round(DEPTH * max(-1.0, min(1.0, (y - self.ref_y) / self.half_depth)) / DEPTH_STEP)
+        if not level:
+            return self.frames[key]
+        if (key, level) not in self.scaled:
+            self.scaled[(key, level)] = Frame(*resample(*self.raw[key], 1 + level * DEPTH_STEP))
+        return self.scaled[(key, level)]
+
     # --- geometry helpers ---
     @property
     def pasture(self):
@@ -391,15 +447,6 @@ class Farm:
             if inside(poly, x, y):
                 return x, y
 
-    def bubble(self, x, y, text, ms):
-        b = tk.Toplevel(self.root)
-        b.overrideredirect(True)
-        tk.Label(b, text=text, font=("Segoe UI", 9, "bold"), fg="#2a2018", bg="#fbf6ea", padx=6, pady=1,
-                 highlightthickness=1, highlightbackground="#2a2018").pack()
-        b.update_idletasks()
-        b.geometry(f"+{self.area[0] + round(x) - b.winfo_reqwidth() // 2}+{self.area[1] + round(y) - b.winfo_reqheight()}")
-        self.root.after(ms, b.destroy)
-
     def menu(self, e):
         m = tk.Menu(self.root, tearoff=0)
         m.add_command(label="Quit", command=self.quit, underline=0)
@@ -412,7 +459,7 @@ class Farm:
         for s in self.flock:
             s.tick(dt)
         self.ticks += 1
-        order = sorted(self.flock, key=lambda s: -s.y)  # nearest first: lower on screen = nearer = on top
+        order = sorted(self.flock, key=lambda s: (not s.held, -s.y))  # a carried sheep goes over everything  # nearest first: lower on screen = nearer = on top
         if order != self.order or self.ticks % 5 == 0:  # restack the moment two sheep pass, and now and then
             self.order = order  # anyway to stay under app windows (a click raises a sheep)
             # The farthest goes to the bottom, then each nearer sheep is slotted directly above the one behind it.
