@@ -1,16 +1,21 @@
 """Build the farm's assets/ from source images. A dev tool: needs Pillow, numpy and scipy (the app itself doesn't).
 
     python tools/prep_assets.py wallpaper <image> [WxH]  -> assets/farm.png at screen size (default: this screen)
-    python tools/prep_assets.py sheep assets/source       -> assets/sheep/<kind>_<pose>_<i>_<dir>.png from SHEETS
+    python tools/prep_assets.py sheep assets/source       -> assets/sheep.dat for the app (and assets/sheep/*.png
+                                                             to look at), from SHEETS
     python tools/prep_assets.py cells <sheet> <out.png>   -> numbered contact sheet, to pick POSES by (row, col)
 
 The sheep sheets are painted sprites on plain paper. Each sprite is found as one blob of ink (small blobs, like
 handwritten frame numbers, are skipped) and blobs are grouped into rows by their ground line. Each sprite's paper
-and painted shadow get a soft alpha, edge pixels are blended toward meadow green (sheep only ever stand on grass), then
-alpha is made all-or-nothing because the desktop layer can't show partial transparency.
+and painted shadow get a soft alpha, the paper is unmixed from the soft edge pixels, eyes are painted out, and after
+scaling the outline is feathered a little. The app shows each sheep in its own per-pixel-alpha window, so soft edges
+really fade into whatever is behind.
 """
+import json
 import os
+import struct
 import sys
+import zlib
 
 import numpy as np
 from scipy import ndimage
@@ -38,7 +43,7 @@ POSES = {
     ("ewe", "shake"): [("a", 2, 5)],
     ("ewe", "scratch"): [("a", 2, 6)],
     ("lamb", "stand"): [("p", 4, 9)],
-    ("lamb", "walk"): [("w", 2, c) for c in range(8)],
+    ("lamb", "walk"): [("w", 2, c) for c in reversed(range(8))],  # painted in walking-backwards order
     ("lamb", "hop"): [("p", 4, 0), ("p", 4, 2)],
     ("lamb", "lie"): [("p", 4, 3)],
     ("lamb", "front"): [("p", 4, 6)],
@@ -46,8 +51,8 @@ POSES = {
 # Sheets are painted at different sizes: each (sheet, kind) has a standing-ish reference frame scaled to HEIGHT.
 REFS = {("p", "ram"): (0, 0), ("w", "ram"): (0, 0), ("a", "ram"): (0, 0), ("a", "ewe"): (2, 0),
         ("p", "lamb"): (4, 9), ("w", "lamb"): (2, 0)}
-HEIGHT = {"ram": 92, "ewe": 74, "lamb": 62}  # screen px, hooves to top of the head/horns
-GRASS = np.array([128, 150, 62], float)  # the meadow's mid green, what soft edges blend toward
+HEIGHT = {"ram": 124, "ewe": 100, "lamb": 84}  # screen px, hooves to top of the head/horns
+FEATHER = 1.2  # screen px: how softly the outline fades out
 SOFT, HARD = 14, 46  # colour distance from paper: below SOFT is paper, above HARD is fully sprite
 SHADOW_BAND = 24  # sheet px above the lowest hoof where the painted shadow can be
 EYE = 17  # sheet px: lighter features up to this size inside a dark face are eyes
@@ -87,6 +92,18 @@ def no_eyes(cell, alpha):
     if face.any():
         flat = np.dstack([ndimage.grey_opening(cell[..., i], size=(EYE, EYE)) for i in range(3)])
         cell[face] = flat[face]
+    # Eyes at the face's edge (tucked against a horn) aren't surrounded by face: small bright spots whose
+    # surroundings are mostly dark face get the face's colour too.
+    spots, _ = ndimage.label((lum > 150) & (alpha >= 0.5))
+    for i, sl in enumerate(ndimage.find_objects(spots), 1):
+        if (spots[sl] == i).sum() > EYE * EYE:
+            continue
+        box = (slice(max(0, sl[0].start - 8), sl[0].stop + 8), slice(max(0, sl[1].start - 8), sl[1].stop + 8))
+        me = spots[box] == i
+        ring = ndimage.binary_dilation(me, iterations=5) & ~me
+        if dark[box][ring].mean() >= 0.4:
+            grown = ndimage.binary_dilation(me, iterations=2) & ~dark[box]  # the eye and its pale rim
+            cell[box][grown] = np.median(cell[box][ring & dark[box]], 0)
 
 
 def cut(rgb, paper, box):
@@ -114,27 +131,29 @@ def cut(rgb, paper, box):
     keep = set(np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])))
     keep |= set(np.unique(labels[alpha == 0]))
     outside = np.isin(labels, [k for k in keep if k])
-    return np.dstack([cell, np.where(outside, alpha, 1.0)])
+    alpha = np.where(outside, alpha, 1.0)
+    a = np.maximum(alpha, 0.05)[..., None]
+    cell = np.clip((cell - paper * (1 - a)) / a, 0, 255)  # a soft edge pixel is sheep * a + paper * (1 - a)
+    return np.dstack([cell, alpha])
 
 
 def finish(sprite, scale):
-    """Scale, blend soft edges toward grass, then hard alpha. Returns a PIL RGBA image cropped to the sprite."""
+    """Scale, then feather the outline a little. Returns a PIL RGBA image cropped to the sprite."""
     h, w = sprite.shape[:2]
     im = Image.fromarray(np.uint8(np.dstack([sprite[..., :3], sprite[..., 3] * 255]).round()))
     im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)  # premultiplies RGBA itself
     px = np.asarray(im, float)
-    a = px[..., 3:] / 255
-    rgb = px[..., :3] * a + GRASS * (1 - a)  # what a half-covered pixel looks like standing on grass
-    out = np.dstack([rgb, np.where(a >= 0.5, 255, 0)]).round().astype(np.uint8)
-    im = Image.fromarray(out)
-    return im.crop(im.getbbox())
+    a = px[..., 3] / 255
+    a *= np.clip(ndimage.gaussian_filter(a, FEATHER), 0, 1)  # the inside stays solid, the rim fades
+    im = Image.fromarray(np.dstack([px[..., :3], a * 255]).round().astype(np.uint8))
+    return im.crop(Image.fromarray((a > 0.02).astype(np.uint8) * 255).getbbox())
 
 
 def pad(frames):
     """Pad one pose's frames to a common size: feet on the bottom row, body centred.
     The body is the top 60% of the sprite, so swinging legs don't make the sheep slide back and forth."""
     def body_x(f):
-        a = np.asarray(f)[: int(f.height * 0.6), :, 3] > 0
+        a = np.asarray(f)[: int(f.height * 0.6), :, 3] > 128
         return np.nonzero(a)[1].mean()
     half = max(max(body_x(f), f.width - body_x(f)) for f in frames)
     w, h = int(2 * half) + 2, max(f.height for f in frames)
@@ -181,14 +200,20 @@ def build_sheep(src_dir):
     os.makedirs(out_dir, exist_ok=True)
     for f in os.listdir(out_dir):
         os.remove(os.path.join(out_dir, f))
-    count = 0
+    index, pixels = [], []
     for (kind, pose), cells in POSES.items():
         frames = [finish(sprite(k, r, c), scale[(k, kind)]) for k, r, c in cells]
         for i, im in enumerate(pad(frames)):
             for d, img in ((1, im), (-1, ImageOps.mirror(im))):
                 img.save(os.path.join(out_dir, f"{kind}_{pose}_{i}_{d}.png"))
-                count += 1
-    print(f"wrote {count} frames to {out_dir}")
+                px = np.asarray(img, float)
+                bgra = np.dstack([px[..., 2::-1] * px[..., 3:] / 255, px[..., 3]])  # premultiplied, as Windows wants
+                index.append([kind, pose, i, d, img.width, img.height])
+                pixels.append(bgra.round().astype(np.uint8).tobytes())
+    head = json.dumps(index).encode()
+    with open(os.path.join(ASSETS, "sheep.dat"), "wb") as f:
+        f.write(struct.pack("<I", len(head)) + head + zlib.compress(b"".join(pixels), 9))
+    print(f"wrote {len(index)} frames to {out_dir} and assets/sheep.dat")
 
 
 def build_wallpaper(src, size=None):

@@ -5,24 +5,29 @@ Run: pythonw sheep.py
 - Click a sheep to say hello; right-click one to quit (your old wallpaper comes back).
 """
 import ctypes
+import ctypes.wintypes as wt
 import json
 import math
 import os
 import random
+import struct
 import time
 import tkinter as tk
+import zlib
 
-user32 = ctypes.windll.user32
+user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
 HWND_BOTTOM, KEEP_POS = 1, 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
-KEY = "#ff00ff"  # window colour made fully transparent
+WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x80000, 0x80, 0x08000000
 HOME = os.environ.get("SHEEPBUDDY_HOME") or os.path.join(os.environ["APPDATA"], "SheepBuddy")
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 WALLPAPER = os.path.join(ASSETS, "farm.png")
+PACK = os.path.join(ASSETS, "sheep.dat")  # every frame, built by tools/prep_assets.py
 
 FLOCK = {"ram": 2, "ewe": 3, "lamb": 3}
 PASTURE_TOP = 0.68  # sheep keep their feet below this line (fraction of screen height): the open meadow
-SPEED = {"ram": 28, "ewe": 28, "lamb": 38}  # px per second at a walk
-STRIDE = {"ram": 7.5, "ewe": 12, "lamb": 6}  # px walked per walk frame, so hooves don't slide over the grass
+# Walking, in sheep heights so it still fits if the art is rebuilt bigger or smaller:
+SPEED = {"ram": 0.28, "ewe": 0.28, "lamb": 0.36}  # heights per second at a walk
+STRIDE = {"ram": 0.12, "ewe": 0.22, "lamb": 0.12}  # heights walked per walk frame, so hooves don't slide
 # What each kind does when it's free, and how often (weights). Each routine is a Sheep method.
 ROUTINES = {
     "ram": {"graze": 40, "stand": 12, "wander": 18, "lie": 6, "lookback": 5, "shake": 4, "buck": 3, "butt": 3,
@@ -33,16 +38,57 @@ ROUTINES = {
 TICK_MS = 50
 
 
-def load_frames():
-    """{(kind, pose, frame, direction): image} for every file in assets/sheep/ (built by tools/prep_assets.py)."""
+def read_pack(path=PACK):
+    """{(kind, pose, frame, direction): (w, h, premultiplied BGRA bytes)} from sheep.dat."""
+    with open(path, "rb") as f:
+        data = f.read()
+    n = struct.unpack("<I", data[:4])[0]
+    index, pixels, at = json.loads(data[4:4 + n]), zlib.decompress(data[4 + n:]), 0
     frames = {}
-    for f in os.listdir(os.path.join(ASSETS, "sheep")):
-        kind, pose, i, d = f[:-4].split("_")
-        frames[(kind, pose, int(i), int(d))] = tk.PhotoImage(file=os.path.join(ASSETS, "sheep", f))
+    for kind, pose, i, d, w, h in index:
+        frames[(kind, pose, i, d)] = (w, h, pixels[at:at + w * h * 4])
+        at += w * h * 4
     return frames
 
 
 # ---------- Windows plumbing ----------
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
+                ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD),
+                ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                ("biClrImportant", wt.DWORD)]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte), ("SourceConstantAlpha", ctypes.c_ubyte),
+                ("AlphaFormat", ctypes.c_ubyte)]
+
+
+gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+gdi32.CreateDIBSection.restype = ctypes.c_void_p
+gdi32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p),
+                                   ctypes.c_void_p, wt.DWORD]
+gdi32.SelectObject.restype = ctypes.c_void_p
+gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.UpdateLayeredWindow.argtypes = [wt.HWND, ctypes.c_void_p, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE),
+                                       ctypes.c_void_p, ctypes.POINTER(wt.POINT), wt.DWORD,
+                                       ctypes.POINTER(BLENDFUNCTION), wt.DWORD]
+MEMDC = gdi32.CreateCompatibleDC(None)
+BLEND = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER, use the bitmap's own (premultiplied) alpha
+
+
+class Frame:
+    """One sheep picture as a Windows bitmap, ready to hand to a layered window."""
+
+    def __init__(self, w, h, bgra):
+        self.w, self.h = w, h
+        header = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0)  # negative height: top-down
+        bits = ctypes.c_void_p()
+        self.bitmap = gdi32.CreateDIBSection(None, ctypes.byref(header), 0, ctypes.byref(bits), None, 0)
+        ctypes.memmove(bits, bgra, len(bgra))
+
 
 def pin_to_desktop(top):
     """Owned by the desktop (Progman) = always just above the wallpaper, so it survives Win+D."""
@@ -54,7 +100,6 @@ def pin_to_desktop(top):
 
 
 def work_area():
-    import ctypes.wintypes as wt
     r = wt.RECT()
     user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0)  # SPI_GETWORKAREA: screen minus taskbar
     return r.left, r.top, r.right, r.bottom
@@ -70,10 +115,10 @@ def set_wallpaper(path):
     user32.SystemParametersInfoW(0x14, 0, path, 3)  # SPI_SETDESKWALLPAPER, save + broadcast
 
 
-# ---------- the flock: canvas items on one transparent desktop layer ----------
+# ---------- the flock: each sheep is its own small per-pixel-alpha window on the desktop ----------
 
 def step(pose, t=0.0, frame=0, fps=0.0, move=None, speed=0.0, hop=0.0, shake=0.0):
-    """One beat of a routine: show `pose` for `t` seconds (or until `move` (x, y) is reached at `speed`),
+    """One beat of a routine: show `pose` for `t` seconds (or until `move` (x, y) is reached at `speed` px/s),
     cycling frames at `fps`, jumping `hop` px high along the way, jittering `shake` px side to side."""
     return {"pose": pose, "t": t, "frame": frame, "fps": fps, "move": move, "speed": speed, "hop": hop, "shake": shake}
 
@@ -86,13 +131,21 @@ class Sheep:
         self.x, self.y = farm.random_spot()
         self.dir = random.choice((1, -1))
         self.count = {p: n for (k, p), n in farm.counts.items() if k == kind}  # frames per pose
+        self.size = farm.frames[(kind, "stand", 0, 1)].h  # walking speeds are in sheep heights
         self.steps, self.now = [step("stand", random.uniform(0.5, 4))], None
         self.elapsed, self.travel, self.span = 0.0, 0.0, 1.0
-        self.shown = farm.frames[(kind, "stand", 0, 1)]
-        self.item = farm.canvas.create_image(self.x, self.y, image=self.shown, anchor="s")
-        self.placed = None
-        farm.canvas.tag_bind(self.item, "<Button-1>", lambda e: self.poke())
-        farm.canvas.tag_bind(self.item, "<Button-3>", farm.menu)
+        self.shown, self.placed = None, None
+        top = tk.Toplevel(farm.root)
+        top.title("Sheep")  # the driver finds sheep by this title
+        top.overrideredirect(True)
+        self.hwnd = pin_to_desktop(top)
+        ex = user32.GetWindowLongW(self.hwnd, -20)  # GWL_EXSTYLE: per-pixel alpha, no taskbar button, no focus
+        user32.SetWindowLongW(self.hwnd, -20, ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        top.bind("<Button-1>", lambda e: self.poke())  # see-through pixels let clicks through to the desktop
+        top.bind("<Button-3>", farm.menu)
+
+    def pace(self, k=1.0):
+        return SPEED[self.kind] * self.size * k
 
     # --- the step queue ---
     def tick(self, dt):
@@ -120,7 +173,7 @@ class Sheep:
                 self.dir = d
                 if "front" in self.count:
                     self.steps.insert(0, st)
-                    st = step("front", 0.2)
+                    st = step("front", 0.35)
         self.now, self.elapsed = st, 0.0
         if st["move"]:
             self.span = max(0.1, math.hypot(st["move"][0] - self.x, st["move"][1] - self.y) / st["speed"])
@@ -129,7 +182,7 @@ class Sheep:
         pose = st["pose"]
         n = self.count[pose]
         if pose == "walk":  # frames follow the ground covered, so hooves don't slide
-            frame = int(self.travel / STRIDE[self.kind]) % n
+            frame = int(self.travel / (STRIDE[self.kind] * self.size)) % n
         elif st["fps"]:
             frame = int(self.elapsed * st["fps"]) % n
         else:
@@ -139,15 +192,17 @@ class Sheep:
             k = min(1.0, self.elapsed / (self.span if st["move"] else st["t"] or 1))
             oy = -st["hop"] * math.sin(math.pi * k)
         if st["shake"]:
-            ox = st["shake"] * (1 if int(self.elapsed * 14) % 2 else -1)
+            ox = st["shake"] * (1 if int(self.elapsed * 8) % 2 else -1)
         image = self.farm.frames[(self.kind, pose, frame, self.dir)]
-        if image is not self.shown:  # Tk calls are the expensive part: skip them when nothing changed
-            self.shown = image
-            self.farm.canvas.itemconfigure(self.item, image=image)
         pos = (round(self.x + ox), round(self.y + oy))
-        if pos != self.placed:
-            self.placed = pos
-            self.farm.canvas.coords(self.item, *pos)
+        if image is self.shown and pos == self.placed:
+            return  # nothing changed: skip the window update
+        self.shown, self.placed = image, pos
+        left, top = self.farm.area[0] + pos[0] - image.w // 2, self.farm.area[1] + pos[1] - image.h  # feet at pos
+        gdi32.SelectObject(MEMDC, image.bitmap)
+        user32.UpdateLayeredWindow(self.hwnd, None, ctypes.byref(wt.POINT(left, top)),
+                                   ctypes.byref(wt.SIZE(image.w, image.h)), MEMDC, ctypes.byref(wt.POINT(0, 0)),
+                                   0, ctypes.byref(BLEND), 2)  # ULW_ALPHA
 
     # --- routines: what a free sheep does next ---
     def choose(self):
@@ -163,52 +218,54 @@ class Sheep:
     def graze(self):
         """Nibble in bouts, now and then lifting the head to chew, or shuffling a step to fresh grass."""
         for _ in range(random.randint(2, 4)):
-            self.steps.append(step("graze", random.uniform(2.5, 6), frame=random.randrange(self.count["graze"])))
+            self.steps.append(step("graze", random.uniform(3, 7), frame=random.randrange(self.count["graze"])))
             r = random.random()
             if r < 0.35:
-                self.steps.append(step("stand", random.uniform(1, 2.5)))
+                self.steps.append(step("stand", random.uniform(1.5, 3)))
             elif r < 0.6:
-                target = self.farm.clamp(self.x + self.dir * random.uniform(10, 25), self.y + random.uniform(-4, 4))
-                self.steps.append(step("walk", move=target, speed=SPEED[self.kind] * 0.6))
+                target = self.farm.clamp(self.x + self.dir * self.size * random.uniform(0.1, 0.25),
+                                         self.y + random.uniform(-4, 4))
+                self.steps.append(step("walk", move=target, speed=self.pace(0.6)))
 
     def wander(self):
-        self.steps += [step("walk", move=self.near(170, 45), speed=SPEED[self.kind] * random.uniform(0.8, 1.2)),
-                       step("stand", random.uniform(0.5, 2))]
+        self.steps += [step("walk", move=self.near(2 * self.size, 0.5 * self.size), speed=self.pace(
+            random.uniform(0.8, 1.1))), step("stand", random.uniform(1, 2.5))]
 
     def lie(self):
-        self.steps += [step("stand", 0.6), step("lie", random.uniform(25, 70)), step("stand", 1)]
+        self.steps += [step("stand", 0.8), step("lie", random.uniform(25, 70)), step("stand", 1.2)]
 
     def front(self):
-        self.steps += [step("front", random.uniform(1.5, 3)), step("stand", 1)]
+        self.steps += [step("front", random.uniform(2, 3.5)), step("stand", 1.2)]
 
     def lookback(self):
-        self.steps += [step("lookback", random.uniform(1.2, 2.5)), step("stand", 1)]
+        self.steps += [step("lookback", random.uniform(1.5, 3)), step("stand", 1.2)]
 
     def shake(self):
-        self.steps += [step("shake", 0.9, shake=2), step("stand", 1.5)]
+        self.steps += [step("shake", 1.0, shake=2), step("stand", 1.5)]
 
     def scratch(self):
-        self.steps += [step("scratch", random.uniform(1.2, 2.2), shake=1), step("stand", 1)]
+        self.steps += [step("scratch", random.uniform(1.5, 2.5), shake=1), step("stand", 1.2)]
 
     def buck(self):
         """A happy kick-up on the spot, sometimes twice."""
         for _ in range(random.randint(1, 2)):
-            self.steps += [step("buck", 0.5, hop=12), step("stand", 0.4)]
+            self.steps += [step("buck", 0.6, hop=0.1 * self.size), step("stand", 0.5)]
         self.steps.append(step("stand", 1.5))
 
     def butt(self):
         """Head down, a short charge at nothing in particular."""
-        target = self.farm.clamp(self.x + self.dir * random.uniform(50, 90), self.y)
-        self.steps += [step("stand", 0.5), step("butt", move=target, speed=140), step("stand", 2)]
+        target = self.farm.clamp(self.x + self.dir * self.size * random.uniform(0.5, 0.8), self.y)
+        self.steps += [step("stand", 0.6), step("butt", move=target, speed=self.size * 1.0), step("stand", 2)]
 
     def frolic(self):
         """Lambs: a fit of hops this way and that."""
         x, y, d = self.x, self.y, self.dir
-        for i in range(random.randint(3, 7)):
+        for i in range(random.randint(3, 6)):
             if random.random() < 0.3:
                 d = -d
-            x, y = self.farm.clamp(x + d * random.uniform(35, 60), y + random.uniform(-12, 12))
-            self.steps.append(step("hop", frame=i, move=(x, y), speed=120, hop=random.uniform(10, 20)))
+            x, y = self.farm.clamp(x + d * self.size * random.uniform(0.4, 0.65), y + random.uniform(-10, 10))
+            self.steps.append(step("hop", frame=i, move=(x, y), speed=self.size * 0.9,
+                                   hop=self.size * random.uniform(0.12, 0.22)))
         self.steps.append(step("stand", 1.5))
 
     def follow(self):
@@ -217,13 +274,14 @@ class Sheep:
         if not ewes:
             return self.wander()
         mum = min(ewes, key=lambda s: math.hypot(s.x - self.x, s.y - self.y) + random.uniform(0, 300))
-        target = self.farm.clamp(mum.x - mum.dir * random.uniform(30, 60), mum.y + random.uniform(-6, 10))
-        self.steps += [step("walk", move=target, speed=SPEED["lamb"] * 1.3), step("stand", random.uniform(2, 5))]
+        target = self.farm.clamp(mum.x - mum.dir * mum.size * random.uniform(0.4, 0.7), mum.y + random.uniform(-6, 10))
+        self.steps += [step("walk", move=target, speed=self.pace(1.15)), step("stand", random.uniform(2, 5))]
 
     def poke(self):
         """Clicked: a lamb skips, a grown sheep stops and looks at you."""
-        self.farm.bubble(self.x, self.y - self.shown.height() - 10, "Baa!", 1500)
-        self.steps = [step("hop", 0.5, hop=16) if self.kind == "lamb" else step("front", 2.5), step("stand", 1)]
+        self.farm.bubble(self.x, self.y - self.size - 12, "Baa!", 1500)
+        self.steps = [step("hop", 0.6, hop=0.2 * self.size) if self.kind == "lamb" else step("front", 2.5),
+                      step("stand", 1)]
         self.now = None
 
     def step_to(self, tx, ty, dist):
@@ -251,26 +309,17 @@ class Farm:
         self.screen = (user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
         self.area = work_area()
         self.set_farm_wallpaper()
-
         l, t, r, b = self.area
-        self.w, self.h = r - l, b - t
-        top = tk.Toplevel(root)  # one transparent layer over the whole desktop holds the flock
-        top.title("Farm")
-        top.overrideredirect(True)
-        top.attributes("-transparentcolor", KEY)
-        top.geometry(f"{self.w}x{self.h}+{l}+{t}")
-        self.canvas = tk.Canvas(top, width=self.w, height=self.h, bg=KEY, highlightthickness=0)
-        self.canvas.pack()
-        self.hwnd = pin_to_desktop(top)
+        self.w, self.h = r - l, b - t  # sheep positions are in work-area coordinates
 
-        self.frames = load_frames()
+        self.frames = {key: Frame(*f) for key, f in read_pack().items()}
         self.counts = {}
         for kind, pose, _, d in self.frames:
             if d == 1:
                 self.counts[(kind, pose)] = self.counts.get((kind, pose), 0) + 1
         self.flock = [Sheep(self, kind) for kind, n in FLOCK.items() for _ in range(n)]
         self.last = time.monotonic()
-        self.ticks, self.order = 0, []
+        self.ticks = 0
         self.tick()
 
     # --- the wallpaper, and remembering the user's own across a crash ---
@@ -300,18 +349,19 @@ class Farm:
     # --- geometry helpers ---
     def clamp(self, x, y):
         top = PASTURE_TOP * self.screen[1] - self.area[1]
-        return min(max(x, 60), self.w - 60), min(max(y, top), self.h - 6)
+        return min(max(x, 80), self.w - 80), min(max(y, top), self.h - 6)
 
     def random_spot(self):
-        return self.clamp(random.uniform(0, self.w), random.uniform(0, self.h))
+        return self.clamp(random.uniform(0, self.w), random.uniform(PASTURE_TOP * self.screen[1] - self.area[1], self.h))
 
     def bubble(self, x, y, text, ms):
-        c = self.canvas
-        t = c.create_text(x, y, text=text, font=("Segoe UI", 9, "bold"), fill="#2a2018")
-        x0, y0, x1, y1 = c.bbox(t)
-        r = c.create_rectangle(x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill="#fbf6ea", outline="#2a2018")
-        c.tag_raise(t)
-        self.root.after(ms, lambda: (c.delete(t), c.delete(r)))
+        b = tk.Toplevel(self.root)
+        b.overrideredirect(True)
+        tk.Label(b, text=text, font=("Segoe UI", 9, "bold"), fg="#2a2018", bg="#fbf6ea", padx=6, pady=1,
+                 highlightthickness=1, highlightbackground="#2a2018").pack()
+        b.update_idletasks()
+        b.geometry(f"+{self.area[0] + round(x) - b.winfo_reqwidth() // 2}+{self.area[1] + round(y) - b.winfo_reqheight()}")
+        self.root.after(ms, b.destroy)
 
     def menu(self, e):
         m = tk.Menu(self.root, tearoff=0)
@@ -325,15 +375,9 @@ class Farm:
         for s in self.flock:
             s.tick(dt)
         self.ticks += 1
-        if self.ticks % 5 == 0:  # stay under app windows (a click raises the layer; this puts it back)
-            user32.SetWindowPos(self.hwnd, HWND_BOTTOM, 0, 0, 0, 0, KEEP_POS)
-        if self.ticks % 10 == 0:  # paint back to front: lower on screen = nearer = on top
-            order = [s.item for s in sorted(self.flock, key=lambda s: s.y)]
-            if order != self.order:  # restack only from the first sheep whose place in the order changed
-                first = next((i for i, (a, b) in enumerate(zip(order, self.order)) if a != b), len(self.order))
-                self.order = order
-                for item in order[first:]:  # each raise repaints that sprite, so touch as few as possible
-                    self.canvas.tag_raise(item)
+        if self.ticks % 5 == 0:  # under app windows, and back to front: lower on screen = nearer = on top
+            for s in sorted(self.flock, key=lambda s: -s.y):  # each goes to the bottom, so the farthest ends lowest
+                user32.SetWindowPos(s.hwnd, HWND_BOTTOM, 0, 0, 0, 0, KEEP_POS)
         self.root.after(TICK_MS, self.tick)
 
     def quit(self):

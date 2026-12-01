@@ -10,13 +10,13 @@ NEEDS = {"graze": {"graze", "walk"}, "wander": {"walk"}, "lie": {"lie"}, "front"
 
 
 def built():
-    """{(kind, pose): frame count} as found in assets/sheep/, both directions present."""
-    files = set(os.listdir(os.path.join(sheep.ASSETS, "sheep")))
+    """{(kind, pose): frame count} as found in sheep.dat, both directions present and the right size."""
+    frames = sheep.read_pack()
     counts = {}
-    for f in files:
-        kind, pose, i, d = f[:-4].split("_")
-        if d == "1":
-            assert f"{kind}_{pose}_{i}_-1.png" in files, f
+    for (kind, pose, i, d), (w, h, px) in frames.items():
+        assert len(px) == w * h * 4, (kind, pose, i, d)
+        if d == 1:
+            assert (kind, pose, i, -1) in frames, (kind, pose, i)
             counts[(kind, pose)] = counts.get((kind, pose), 0) + 1
     return counts
 
