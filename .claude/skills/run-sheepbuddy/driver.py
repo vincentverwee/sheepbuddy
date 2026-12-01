@@ -102,9 +102,12 @@ try:
     time.sleep(4)  # painting the wallpaper can take a moment
     check("farm is the wallpaper", os.path.normcase(get_wallpaper()) == os.path.normcase(sheep.WALLPAPER), get_wallpaper())
     show_desktop()  # the farm lives under app windows, so uncover it
-    found = find(proc.pid, "Farm")
-    check("farm layer covers the work area", found and found[0] == area, f"{found and found[0]} vs {area}")
-    check("farm layer sits on the desktop, under apps", found and below_is_desktop(found[1]) in ("Progman", "WorkerW"),
+    found = find(proc.pid, "Sheep")
+    inside = found and area[0] <= found[0][0] and area[1] <= found[0][1] and found[0][2] <= area[2] + 200
+    check("a sheep window is on the meadow", inside, f"{found and found[0]} in {area}")
+    layered = found and u.GetWindowLongW(found[1], -20) & 0x80000  # WS_EX_LAYERED: soft per-pixel alpha
+    check("sheep windows use per-pixel alpha", bool(layered))
+    check("sheep sit on the desktop, under apps", found and below_is_desktop(found[1]) in ("Progman", "WorkerW"),
           found and below_is_desktop(found[1]))
     time.sleep(3)  # let the flock move a little
     ImageGrab.grab(all_screens=True).save(os.path.join(OUT, "1_farm.png"))

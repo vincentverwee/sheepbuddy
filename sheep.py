@@ -24,7 +24,10 @@ WALLPAPER = os.path.join(ASSETS, "farm.png")
 PACK = os.path.join(ASSETS, "sheep.dat")  # every frame, built by tools/prep_assets.py
 
 FLOCK = {"ram": 2, "ewe": 3, "lamb": 3}
-PASTURE_TOP = 0.68  # sheep keep their feet below this line (fraction of screen height): the open meadow
+# Where sheep keep their feet: the open meadow in front of the trees and along the fence, as (x, y) fractions of
+# the screen (the wallpaper fills it), going round the outline.
+PASTURE = [(0.005, 0.664), (0.256, 0.664), (0.991, 0.660), (0.995, 0.709), (0.988, 0.798), (0.777, 0.804),
+           (0.516, 0.816), (0.256, 0.826), (0.057, 0.774), (0.0, 0.774), (0.0, 0.709)]
 # Walking, in sheep heights so it still fits if the art is rebuilt bigger or smaller:
 SPEED = {"ram": 0.28, "ewe": 0.28, "lamb": 0.36}  # heights per second at a walk
 STRIDE = {"ram": 0.12, "ewe": 0.22, "lamb": 0.12}  # heights walked per walk frame, so hooves don't slide
@@ -32,7 +35,7 @@ STRIDE = {"ram": 0.12, "ewe": 0.22, "lamb": 0.12}  # heights walked per walk fra
 ROUTINES = {
     "ram": {"graze": 40, "stand": 12, "wander": 18, "lie": 6, "lookback": 5, "shake": 4, "buck": 3, "butt": 3,
             "front": 4},
-    "ewe": {"graze": 45, "stand": 12, "wander": 20, "shake": 5, "scratch": 6, "front": 5},
+    "ewe": {"graze": 45, "stand": 12, "wander": 20, "shake": 5, "scratch": 6},  # no front: the only one is mid-step
     "lamb": {"stand": 14, "wander": 14, "lie": 16, "frolic": 18, "follow": 16, "front": 5},
 }
 TICK_MS = 50
@@ -49,6 +52,23 @@ def read_pack(path=PACK):
         frames[(kind, pose, i, d)] = (w, h, pixels[at:at + w * h * 4])
         at += w * h * 4
     return frames
+
+
+def inside(poly, x, y):
+    """Point in polygon (ray casting)."""
+    hit = False
+    for (x0, y0), (x1, y1) in zip(poly, poly[1:] + poly[:1]):
+        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+            hit = not hit
+    return hit
+
+
+def nearest_on(a, b, x, y):
+    """The point on segment a-b nearest to (x, y)."""
+    (x0, y0), (x1, y1) = a, b
+    dx, dy = x1 - x0, y1 - y0
+    t = max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / ((dx * dx + dy * dy) or 1)))
+    return x0 + t * dx, y0 + t * dy
 
 
 # ---------- Windows plumbing ----------
@@ -280,7 +300,8 @@ class Sheep:
     def poke(self):
         """Clicked: a lamb skips, a grown sheep stops and looks at you."""
         self.farm.bubble(self.x, self.y - self.size - 12, "Baa!", 1500)
-        self.steps = [step("hop", 0.6, hop=0.2 * self.size) if self.kind == "lamb" else step("front", 2.5),
+        self.steps = [step("hop", 0.6, hop=0.2 * self.size) if self.kind == "lamb" else
+                      step("front" if "front" in self.count else "stand", 2.5),
                       step("stand", 1)]
         self.now = None
 
@@ -319,7 +340,7 @@ class Farm:
                 self.counts[(kind, pose)] = self.counts.get((kind, pose), 0) + 1
         self.flock = [Sheep(self, kind) for kind, n in FLOCK.items() for _ in range(n)]
         self.last = time.monotonic()
-        self.ticks = 0
+        self.ticks, self.order = 0, []
         self.tick()
 
     # --- the wallpaper, and remembering the user's own across a crash ---
@@ -347,12 +368,28 @@ class Farm:
         set_wallpaper(WALLPAPER)
 
     # --- geometry helpers ---
+    @property
+    def pasture(self):
+        """PASTURE in work-area pixels."""
+        return [(fx * self.screen[0] - self.area[0], fy * self.screen[1] - self.area[1]) for fx, fy in PASTURE]
+
     def clamp(self, x, y):
-        top = PASTURE_TOP * self.screen[1] - self.area[1]
-        return min(max(x, 80), self.w - 80), min(max(y, top), self.h - 6)
+        """The nearest spot in the pasture, and not so near the screen's sides that the sheep is cut off."""
+        x = min(max(x, 80), self.w - 80)
+        poly = self.pasture
+        if inside(poly, x, y):
+            return x, y
+        nx, ny = min((nearest_on(a, b, x, y) for a, b in zip(poly, poly[1:] + poly[:1])),
+                     key=lambda p: math.hypot(p[0] - x, p[1] - y))
+        return min(max(nx, 80), self.w - 80), ny
 
     def random_spot(self):
-        return self.clamp(random.uniform(0, self.w), random.uniform(PASTURE_TOP * self.screen[1] - self.area[1], self.h))
+        poly = self.pasture
+        xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+        while True:
+            x, y = random.uniform(max(80, min(xs)), min(self.w - 80, max(xs))), random.uniform(min(ys), max(ys))
+            if inside(poly, x, y):
+                return x, y
 
     def bubble(self, x, y, text, ms):
         b = tk.Toplevel(self.root)
@@ -375,9 +412,17 @@ class Farm:
         for s in self.flock:
             s.tick(dt)
         self.ticks += 1
-        if self.ticks % 5 == 0:  # under app windows, and back to front: lower on screen = nearer = on top
-            for s in sorted(self.flock, key=lambda s: -s.y):  # each goes to the bottom, so the farthest ends lowest
-                user32.SetWindowPos(s.hwnd, HWND_BOTTOM, 0, 0, 0, 0, KEEP_POS)
+        order = sorted(self.flock, key=lambda s: -s.y)  # nearest first: lower on screen = nearer = on top
+        if order != self.order or self.ticks % 5 == 0:  # restack the moment two sheep pass, and now and then
+            self.order = order  # anyway to stay under app windows (a click raises a sheep)
+            # The farthest goes to the bottom, then each nearer sheep is slotted directly above the one behind it.
+            # No move ever puts a near sheep behind a far one, not even for the moment between two calls (Windows
+            # may draw in between, and a sheep would flash behind another).
+            user32.SetWindowPos(order[-1].hwnd, HWND_BOTTOM, 0, 0, 0, 0, KEEP_POS)
+            for near, behind in reversed(list(zip(order, order[1:]))):
+                above = user32.GetWindow(behind.hwnd, 3)  # GW_HWNDPREV: the window just above
+                if above != near.hwnd:
+                    user32.SetWindowPos(near.hwnd, above or 0, 0, 0, 0, 0, KEEP_POS)  # 0 = HWND_TOP
         self.root.after(TICK_MS, self.tick)
 
     def quit(self):

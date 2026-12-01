@@ -39,7 +39,6 @@ POSES = {
     ("ewe", "stand"): [("a", 2, 0)],
     ("ewe", "walk"): [("a", 2, 1), ("a", 2, 2), ("a", 2, 3), ("a", 2, 2)],
     ("ewe", "graze"): [("a", 2, 4), ("a", 2, 7)],
-    ("ewe", "front"): [("a", 1, 1)],
     ("ewe", "shake"): [("a", 2, 5)],
     ("ewe", "scratch"): [("a", 2, 6)],
     ("lamb", "stand"): [("p", 4, 9)],
@@ -53,6 +52,11 @@ REFS = {("p", "ram"): (0, 0), ("w", "ram"): (0, 0), ("a", "ram"): (0, 0), ("a", 
         ("p", "lamb"): (4, 9), ("w", "lamb"): (2, 0)}
 HEIGHT = {"ram": 124, "ewe": 100, "lamb": 84}  # screen px, hooves to top of the head/horns
 FEATHER = 1.2  # screen px: how softly the outline fades out
+GRASS_FADE = 0.16  # bottom fraction of a sheep that fades into the grass, as if standing in it...
+GRASS_FLOOR = 0.4  # ...down to this much opacity at the hooves...
+GRASS = np.array([170, 159, 64], float)  # ...while taking on the meadow's colour (its median in the pasture band),
+# so where a sheep stands in front of another, its legs look hidden by grass rather than see-through
+AIRBORNE = {"hop", "buck"}  # feet off the ground: no fade
 SOFT, HARD = 14, 46  # colour distance from paper: below SOFT is paper, above HARD is fully sprite
 SHADOW_BAND = 24  # sheet px above the lowest hoof where the painted shadow can be
 EYE = 17  # sheet px: lighter features up to this size inside a dark face are eyes
@@ -149,6 +153,17 @@ def finish(sprite, scale):
     return im.crop(Image.fromarray((a > 0.02).astype(np.uint8) * 255).getbbox())
 
 
+def in_grass(im):
+    """Fade the bottom GRASS_FADE of the picture (hooves, lower legs) so the sheep seems to stand in the grass."""
+    px = np.asarray(im, float).copy()
+    h = px.shape[0]
+    t = np.clip((np.arange(h) - h * (1 - GRASS_FADE)) / (h * GRASS_FADE), 0, 1)  # 0 above the band, 1 at the hooves
+    t = (t * t * (3 - 2 * t))[:, None, None]  # smoothstep: no visible line where the fade starts
+    px[..., :3] += (GRASS - px[..., :3]) * t * 0.85
+    px[..., 3:] *= 1 - t * (1 - GRASS_FLOOR)
+    return Image.fromarray(px.round().astype(np.uint8))
+
+
 def pad(frames):
     """Pad one pose's frames to a common size: feet on the bottom row, body centred.
     The body is the top 60% of the sprite, so swinging legs don't make the sheep slide back and forth."""
@@ -204,6 +219,8 @@ def build_sheep(src_dir):
     for (kind, pose), cells in POSES.items():
         frames = [finish(sprite(k, r, c), scale[(k, kind)]) for k, r, c in cells]
         for i, im in enumerate(pad(frames)):
+            if pose not in AIRBORNE:
+                im = in_grass(im)
             for d, img in ((1, im), (-1, ImageOps.mirror(im))):
                 img.save(os.path.join(out_dir, f"{kind}_{pose}_{i}_{d}.png"))
                 px = np.asarray(img, float)

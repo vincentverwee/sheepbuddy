@@ -1,3 +1,4 @@
+import math
 import os
 import unittest
 
@@ -33,12 +34,23 @@ class Assets(unittest.TestCase):
 
 
 class Pasture(unittest.TestCase):
-    def test_clamp_keeps_sheep_in_the_meadow(self):
+    def test_sheep_stay_in_the_pasture(self):
         farm = sheep.Farm.__new__(sheep.Farm)  # just the geometry, no windows
         farm.screen, farm.area, farm.w, farm.h = (1920, 1080), (0, 0, 1920, 1040), 1920, 1040
-        for x, y in ((-500, -500), (5000, 5000), (960, 0), (960, 900)):
+        poly = farm.pasture
+        edges = list(zip(poly, poly[1:] + poly[:1]))
+
+        def on_or_in(x, y):
+            return sheep.inside(poly, x, y) or min(
+                math.hypot(*(p - q for p, q in zip(sheep.nearest_on(a, b, x, y), (x, y)))) for a, b in edges) < 1
+
+        for x, y in ((-500, -500), (5000, 5000), (960, 0), (960, 1000), (1700, 640), (1100, 600), (40, 700)):
             cx, cy = farm.clamp(x, y)
-            self.assertTrue(60 <= cx <= 1860 and sheep.PASTURE_TOP * 1080 <= cy <= 1034, (cx, cy))
+            self.assertTrue(on_or_in(cx, cy) and 80 <= cx <= 1840, (x, y, cx, cy))
+        self.assertEqual(farm.clamp(700, 750), (700, 750))  # already in the meadow: left alone
+        for _ in range(200):
+            self.assertTrue(sheep.inside(poly, *farm.random_spot()))
+        self.assertFalse(sheep.inside(poly, 1700, 640))  # the farmyard, behind the meadow
 
 
 if __name__ == "__main__":
