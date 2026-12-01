@@ -1,178 +1,194 @@
-"""Build the farm's assets/ from source images. A dev tool: needs Pillow (the app itself doesn't).
+"""Build the farm's assets/ from source images. A dev tool: needs Pillow, numpy and scipy (the app itself doesn't).
 
-    python tools/prep_assets.py wallpaper <image> [WxH]   -> assets/farm.png at screen size (default: this screen)
-    python tools/prep_assets.py sheep <character sheet>    -> assets/sheep/*.png, one file per frame and direction
-    python tools/prep_assets.py props <props image>        -> assets/props/{trough,rack}_{0,1,2}.png (empty/some/full)
+    python tools/prep_assets.py wallpaper <image> [WxH]  -> assets/farm.png at screen size (default: this screen)
+    python tools/prep_assets.py sheep assets/source       -> assets/sheep/<kind>_<pose>_<i>_<dir>.png from SHEETS
+    python tools/prep_assets.py cells <sheet> <out.png>   -> numbered contact sheet, to pick POSES by (row, col)
 
-The sheep sheet is cut by the cell boxes in CELLS below (pixel boxes on the 1376x768 sheet). Each cell's beige
-background and grid lines are flood-filled away from the cell edge, stopping at the sprite's dark outline, then the
-sprite is shrunk onto a 2x pixel grid with a small fixed palette so it stays crisp and has hard, all-or-nothing
-edges (the desktop layer can't show partial transparency).
+The sheep sheets are painted sprites on plain paper. Each sprite is found as one blob of ink (small blobs, like
+handwritten frame numbers, are skipped) and blobs are grouped into rows by their ground line. Each sprite's paper
+and painted shadow get a soft alpha, edge pixels are blended toward meadow green (sheep only ever stand on grass), then
+alpha is made all-or-nothing because the desktop layer can't show partial transparency.
 """
 import os
 import sys
 
-from PIL import Image, ImageOps
+import numpy as np
+from scipy import ndimage
+from PIL import Image, ImageDraw, ImageOps
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, "assets")
 
-# Cell boxes on the character sheet (x0, y0, x1, y1). All sprites face right; left is mirrored.
-CELLS = {
-    "stand": (545, 130, 690, 255),
-    "walk": [(40, 470, 185, 585), (205, 470, 345, 585), (370, 470, 515, 585), (545, 470, 690, 585)],
-    "graze": [(40, 303, 180, 422), (205, 303, 340, 422)],
-    "lying": (785, 470, 915, 585),
-    "shorn_stand": (372, 635, 500, 748),
-    "shorn_walk": [(205, 635, 335, 748), (372, 635, 500, 748)],  # the first sheared cell leaks background: skipped
-    "shorn_graze": [(718, 635, 850, 748), (883, 635, 1015, 748)],
-    "black": (1212, 470, 1345, 585),
-    "black_shorn": (1075, 635, 1210, 748),
+SHEETS = {"p": "sheet_poses2.jpg", "w": "sheet_walks.jpg", "a": "sheet_actions.jpg"}  # in assets/source/
+# (kind, pose) -> frames as (sheet, row, col), picked from `cells`. All face right; left is mirrored.
+POSES = {
+    ("ram", "stand"): [("p", 0, 0)],
+    ("ram", "walk"): [("w", 0, c) for c in range(8)],
+    ("ram", "graze"): [("p", 1, 3), ("p", 1, 4), ("a", 0, 3)],
+    ("ram", "lie"): [("p", 1, 5)],
+    ("ram", "front"): [("a", 0, 1)],
+    ("ram", "lookback"): [("a", 0, 4)],
+    ("ram", "shake"): [("a", 0, 5)],
+    ("ram", "butt"): [("a", 0, 6)],
+    ("ram", "buck"): [("a", 0, 7)],
+    ("ewe", "stand"): [("a", 2, 0)],
+    ("ewe", "walk"): [("a", 2, 1), ("a", 2, 2), ("a", 2, 3), ("a", 2, 2)],
+    ("ewe", "graze"): [("a", 2, 4), ("a", 2, 7)],
+    ("ewe", "front"): [("a", 1, 1)],
+    ("ewe", "shake"): [("a", 2, 5)],
+    ("ewe", "scratch"): [("a", 2, 6)],
+    ("lamb", "stand"): [("p", 4, 9)],
+    ("lamb", "walk"): [("w", 2, c) for c in range(8)],
+    ("lamb", "hop"): [("p", 4, 0), ("p", 4, 2)],
+    ("lamb", "lie"): [("p", 4, 3)],
+    ("lamb", "front"): [("p", 4, 6)],
 }
-SHEET_TO_SCREEN = 0.32  # source sheet pixels -> screen pixels for an adult (sheep ~45px long on screen)
-SIZE = {"ewe": 1.0, "ram": 1.1, "black": 1.0, "lamb": 0.62, "blacklamb": 0.62}
-SHADOW = (58, 66, 20, 255)
+# Sheets are painted at different sizes: each (sheet, kind) has a standing-ish reference frame scaled to HEIGHT.
+REFS = {("p", "ram"): (0, 0), ("w", "ram"): (0, 0), ("a", "ram"): (0, 0), ("a", "ewe"): (2, 0),
+        ("p", "lamb"): (4, 9), ("w", "lamb"): (2, 0)}
+HEIGHT = {"ram": 92, "ewe": 74, "lamb": 62}  # screen px, hooves to top of the head/horns
+GRASS = np.array([128, 150, 62], float)  # the meadow's mid green, what soft edges blend toward
+SOFT, HARD = 14, 46  # colour distance from paper: below SOFT is paper, above HARD is fully sprite
+SHADOW_BAND = 24  # sheet px above the lowest hoof where the painted shadow can be
+EYE = 17  # sheet px: lighter features up to this size inside a dark face are eyes
+MIN_SPRITE = 70  # sheet px: anything smaller across or tall is a handwritten frame number, not a sheep
 
 
-def is_background(p):
-    """The sheet's beige paper and its grid lines: warm (red well above blue) and fairly light."""
-    r, g, b = p[:3]
-    return r - b >= 18 and (r * 299 + g * 587 + b * 114) // 1000 >= 120
+def paper_distance(rgb, paper):
+    return np.sqrt(((rgb - paper) ** 2).sum(-1))
 
 
-def cut(sheet, box):
-    """Sprite from one cell, background flood-filled away from the cell edge (stops at the outline)."""
-    im = sheet.crop(box).convert("RGBA")
-    w, h = im.size
-    px = im.load()
-    stack = [(x, y) for x in range(w) for y in (0, h - 1)] + [(x, y) for y in range(h) for x in (0, w - 1)]
-    seen = set()
-    while stack:
-        x, y = stack.pop()
-        if (x, y) in seen or not (0 <= x < w and 0 <= y < h) or not is_background(px[x, y]):
-            continue
-        seen.add((x, y))
-        px[x, y] = (0, 0, 0, 0)
-        stack += [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]
+def find_cells(rgb, paper):
+    """[[(x0, y0, x1, y1), ...] per row]: each sprite's box, with a little paper margin."""
+    ink = ndimage.binary_dilation(paper_distance(rgb, paper) > HARD, iterations=4)  # join a sprite's brush strokes
+    labels, _ = ndimage.label(ink)
+    boxes = []
+    for sl in ndimage.find_objects(labels):
+        y0, y1, x0, x1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
+        if x1 - x0 >= MIN_SPRITE and y1 - y0 >= MIN_SPRITE:  # skips handwritten frame numbers and specks
+            boxes.append((max(0, x0 - 4), max(0, y0 - 4), min(rgb.shape[1], x1 + 4), min(rgb.shape[0], y1 + 4)))
+    rows = []  # group into rows: a box joins the row whose bottom edge (the ground line) is close to its own
+    for b in sorted(boxes, key=lambda b: b[3]):
+        if rows and b[3] - rows[-1][-1][3] < 60:
+            rows[-1].append(b)
+        else:
+            rows.append([b])
+    return [sorted(r) for r in rows]
+
+
+def no_eyes(cell, alpha):
+    """Sheep here have no eyes: inside the dark face, wipe out small features lighter than the face (eyes, glints,
+    eye rims) with a greyscale opening, keeping the face's broad shading."""
+    lum = cell @ [0.299, 0.587, 0.114]
+    dark = (lum < 75) & (alpha >= 0.5)
+    face = ndimage.binary_fill_holes(ndimage.binary_closing(dark, iterations=3))
+    face = ndimage.binary_opening(face, iterations=EYE // 2)  # heads, not thin legs
+    face = ndimage.binary_erosion(face, iterations=2)  # leave the face's own edge alone
+    if face.any():
+        flat = np.dstack([ndimage.grey_opening(cell[..., i], size=(EYE, EYE)) for i in range(3)])
+        cell[face] = flat[face]
+
+
+def cut(rgb, paper, box):
+    """RGBA float sprite: paper and the painted ground shadow get soft alpha by their distance from paper."""
+    x0, y0, x1, y1 = box
+    cell = rgb[y0:y1, x0:x1]
+    d = paper_distance(cell, paper)
+    alpha = np.clip((d - SOFT) / (HARD - SOFT), 0, 1)
+    # The painted shadow (neutral mid grey around the feet) would turn into a solid grey disc: drop it.
+    lum = cell @ [0.299, 0.587, 0.114]
+    dark_rows = np.nonzero((lum < 70).sum(1) >= 3)[0]
+    feet = dark_rows.max() if len(dark_rows) else len(lum)
+    shadow = (lum > 95) & (lum < 225) & (np.ptp(cell, -1) < 40)
+    shadow[:max(0, feet - SHADOW_BAND)] = False
+    alpha[shadow] = 0
+    # Only the sheep itself: drop bits of neighbouring cells or frame numbers caught in the box.
+    blobs, n = ndimage.label(alpha >= 0.5)
+    if n > 1:
+        sizes = ndimage.sum(np.ones_like(alpha), blobs, range(1, n + 1))
+        alpha[np.isin(blobs, 1 + np.nonzero(sizes < 0.05 * sizes.max())[0])] = 0
+    # Background = not-fully-sprite regions touching the edge or holding real paper (gaps between legs).
+    # Paper-ish spots inside the wool that hold no paper stay solid.
+    no_eyes(cell, alpha)
+    labels, n = ndimage.label(alpha < 1)
+    keep = set(np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])))
+    keep |= set(np.unique(labels[alpha == 0]))
+    outside = np.isin(labels, [k for k in keep if k])
+    return np.dstack([cell, np.where(outside, alpha, 1.0)])
+
+
+def finish(sprite, scale):
+    """Scale, blend soft edges toward grass, then hard alpha. Returns a PIL RGBA image cropped to the sprite."""
+    h, w = sprite.shape[:2]
+    im = Image.fromarray(np.uint8(np.dstack([sprite[..., :3], sprite[..., 3] * 255]).round()))
+    im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)  # premultiplies RGBA itself
+    px = np.asarray(im, float)
+    a = px[..., 3:] / 255
+    rgb = px[..., :3] * a + GRASS * (1 - a)  # what a half-covered pixel looks like standing on grass
+    out = np.dstack([rgb, np.where(a >= 0.5, 255, 0)]).round().astype(np.uint8)
+    im = Image.fromarray(out)
     return im.crop(im.getbbox())
 
 
-def shrink(im, scale):
-    """Onto a 2x pixel grid: box-average down to art pixels, snap to a small palette, hard alpha, double up."""
-    w, h = max(1, round(im.width * scale / 2)), max(1, round(im.height * scale / 2))
-    small = im.resize((w, h), Image.BOX)
-    alpha = small.getchannel("A").point(lambda a: 255 if a >= 128 else 0)
-    rgb = small.convert("RGB").quantize(16, method=Image.MEDIANCUT, dither=Image.NONE).convert("RGB")
-    out = rgb.convert("RGBA")
-    out.putalpha(alpha)
-    return out.resize((w * 2, h * 2), Image.NEAREST)
-
-
-def tint_shorn(im, shorn_ref):
-    """A shorn-looking copy of a fleece sprite: light wool pixels take the sheared fleece's colour."""
-    light = [p for p in shorn_ref.getdata() if p[3] and sum(p[:3]) > 330]
-    ref = tuple(sorted(light, key=sum)[len(light) // 2][:3]) if light else (165, 155, 160)
-    out = im.copy()
-    px = out.load()
-    for y in range(out.height):
-        for x in range(out.width):
-            r, g, b, a = px[x, y]
-            if a and r + g + b > 450:
-                k = (r + g + b) / 690
-                px[x, y] = tuple(min(255, int(c * k)) for c in ref) + (255,)
-    return out
-
-
-def frame_canvas(sprites):
-    """Pad every frame of an animal to one size, feet on the bottom row, centred, with a shadow under them."""
-    w = max(s.width for s in sprites) + 4
-    h = max(s.height for s in sprites) + 4
+def pad(frames):
+    """Pad one pose's frames to a common size: feet on the bottom row, body centred.
+    The body is the top 60% of the sprite, so swinging legs don't make the sheep slide back and forth."""
+    def body_x(f):
+        a = np.asarray(f)[: int(f.height * 0.6), :, 3] > 0
+        return np.nonzero(a)[1].mean()
+    half = max(max(body_x(f), f.width - body_x(f)) for f in frames)
+    w, h = int(2 * half) + 2, max(f.height for f in frames)
     out = []
-    for s in sprites:
-        c = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        sx, sy = (w - s.width) // 2, h - 2 - s.height
-        sw = int(s.width * 0.9)  # flat shadow: a 2px-tall ellipse under the feet
-        for x in range(sw):
-            for dy in range(2):
-                c.putpixel(((w - sw) // 2 + x, h - 2 + dy), SHADOW)
-        c.alpha_composite(s, (sx, sy))
+    for f in frames:
+        c = Image.new("RGBA", (w, h))
+        c.paste(f, (round(w / 2 - body_x(f)), h - f.height))
         out.append(c)
     return out
 
 
-def build_sheep(sheet_path):
-    sheet = Image.open(sheet_path).convert("RGB")
-    raw = {}
-    for name, box in CELLS.items():
-        raw[name] = [cut(sheet, b) for b in box] if isinstance(box, list) else cut(sheet, box)
-    raw["shorn_lying"] = tint_shorn(raw["lying"], raw["shorn_stand"])
+def load(sheet_path):
+    rgb = np.asarray(Image.open(sheet_path).convert("RGB"), float)
+    paper = np.median(rgb[:20, :20].reshape(-1, 3), 0)
+    return rgb, paper, find_cells(rgb, paper)
 
-    poses = {  # (woolly, pose) -> source frames, 4 walk frames / 2 graze frames like the game expects
-        (1, "stand"): [raw["stand"]], (1, "walk"): raw["walk"], (1, "graze"): raw["graze"], (1, "sick"): [raw["lying"]],
-        (0, "stand"): [raw["shorn_stand"]], (0, "walk"): raw["shorn_walk"] * 2,
-        (0, "graze"): raw["shorn_graze"], (0, "sick"): [raw["shorn_lying"]],
-    }
-    black = {(1, p): [raw["black"]] * len(f) for (w, p), f in poses.items() if w}  # one pose: it slides and bobs
-    black.update({(0, p): [raw["black_shorn"]] * len(f) for (w, p), f in poses.items() if not w})
-    os.makedirs(os.path.join(ASSETS, "sheep"), exist_ok=True)
+
+def build_cells(sheet_path, out):
+    """Contact sheet with every found cell boxed and numbered row,col."""
+    im = Image.open(sheet_path).convert("RGB")
+    _, _, rows = load(sheet_path)
+    d = ImageDraw.Draw(im)
+    for r, row in enumerate(rows):
+        for c, box in enumerate(row):
+            d.rectangle(box, outline=(220, 0, 0), width=3)
+            d.text((box[0] + 6, box[1] + 4), f"{r},{c}", fill=(220, 0, 0))
+    im.save(out)
+    print(f"{len(rows)} rows: {[len(r) for r in rows]} cells -> {out}")
+
+
+def build_sheep(src_dir):
+    sheets = {k: load(os.path.join(src_dir, f)) for k, f in SHEETS.items()}
+
+    def sprite(key, r, c):
+        rgb, paper, rows = sheets[key]
+        return cut(rgb, paper, rows[r][c])
+
+    def height(sp):
+        ys = np.nonzero((sp[..., 3] >= 0.5).any(1))[0]
+        return ys[-1] - ys[0] + 1
+
+    scale = {(k, kind): HEIGHT[kind] / height(sprite(k, r, c)) for (k, kind), (r, c) in REFS.items()}
+    out_dir = os.path.join(ASSETS, "sheep")
+    os.makedirs(out_dir, exist_ok=True)
+    for f in os.listdir(out_dir):
+        os.remove(os.path.join(out_dir, f))
     count = 0
-    for kind, size in SIZE.items():
-        table = black if kind.startswith("black") else poses
-        lamb = kind.endswith("lamb")
-        for (woolly, pose), frames in table.items():
-            if lamb and not woolly:
-                continue  # lambs are never sheared: they use the woolly art, filed under woolly=0 like the game asks
-            sized = frame_canvas([shrink(f, SHEET_TO_SCREEN * size) for f in frames])
-            for i, img in enumerate(sized):
-                for d, im in ((1, img), (-1, ImageOps.mirror(img))):
-                    im.save(os.path.join(ASSETS, "sheep", f"{kind}_{0 if lamb else woolly}_{pose}_{i}_{d}.png"))
-                    count += 1
-    print(f"wrote {count} frames to {os.path.join(ASSETS, 'sheep')}")
-
-
-# Prop boxes on the 1376x768 props image (x0, y0, x1, y1); the art there is already 1x pixel art with hard alpha.
-PROPS = {"trough": (285, 370, 336, 420), "rack": (336, 370, 372, 410)}
-
-
-def is_fill(kind, p):
-    """The water surface (cool grey) or the hay (warm and light): what empties out as the stock runs down."""
-    r, g, b = p[:3]
-    lum = (r * 299 + g * 587 + b * 114) // 1000
-    return r - b < 15 and lum > 70 if kind == "trough" else r - b > 60 and lum > 110
-
-
-def prop_levels(kind, full):
-    """[empty, some, full]: fill pixels take the prop's darkest tone; 'some' keeps only the lower half of the fill."""
-    px = full.load()
-    fill = [(x, y) for y in range(full.height) for x in range(full.width) if px[x, y][3] and is_fill(kind, px[x, y])]
-    dark = min((px[x, y] for y in range(full.height) for x in range(full.width) if px[x, y][3]), key=lambda c: sum(c[:3]))
-    mid = sorted(y for _, y in fill)[len(fill) // 2]
-    out = []
-    for keep in (lambda y: False, lambda y: y >= mid):
-        im = full.copy()
-        for x, y in fill:
-            if not keep(y):
-                im.putpixel((x, y), dark)
-        out.append(im)
-    return out + [full]
-
-
-def build_props(src):
-    sheet = Image.open(src).convert("RGBA")
-    os.makedirs(os.path.join(ASSETS, "props"), exist_ok=True)
-    for kind, box in PROPS.items():
-        im = sheet.crop(box)
-        im = im.crop(im.getbbox())
-        alpha = im.getchannel("A").point(lambda a: 255 if a >= 128 else 0)
-        im = im.convert("RGB").quantize(16, method=Image.MEDIANCUT, dither=Image.NONE).convert("RGBA")
-        im.putalpha(alpha)
-        for level, lv in enumerate(prop_levels(kind, im)):
-            lv.resize((lv.width * 2, lv.height * 2), Image.NEAREST).save(os.path.join(ASSETS, "props", f"{kind}_{level}.png"))
-        if kind == "trough":  # art.WATER must be this, the driver counts it to see a filled trough
-            px = im.load()
-            water = [px[x, y][:3] for y in range(im.height) for x in range(im.width) if px[x, y][3] and is_fill(kind, px[x, y])]
-            print("commonest water tone: #%02x%02x%02x" % max(set(water), key=water.count))
-    print(f"wrote 6 props to {os.path.join(ASSETS, 'props')}")
+    for (kind, pose), cells in POSES.items():
+        frames = [finish(sprite(k, r, c), scale[(k, kind)]) for k, r, c in cells]
+        for i, im in enumerate(pad(frames)):
+            for d, img in ((1, im), (-1, ImageOps.mirror(im))):
+                img.save(os.path.join(out_dir, f"{kind}_{pose}_{i}_{d}.png"))
+                count += 1
+    print(f"wrote {count} frames to {out_dir}")
 
 
 def build_wallpaper(src, size=None):
@@ -189,7 +205,7 @@ def build_wallpaper(src, size=None):
         ch = im.width * H // W
         im = im.crop((0, (im.height - ch) // 2, im.width, (im.height + ch) // 2))
     os.makedirs(ASSETS, exist_ok=True)
-    im.resize((W, H), Image.NEAREST).save(os.path.join(ASSETS, "farm.png"))  # nearest keeps pixel art crisp
+    im.resize((W, H), Image.LANCZOS).save(os.path.join(ASSETS, "farm.png"))
     print(f"wrote {os.path.join(ASSETS, 'farm.png')} at {W}x{H}")
 
 
@@ -199,7 +215,7 @@ if __name__ == "__main__":
         build_wallpaper(src, tuple(int(v) for v in sys.argv[3].split("x")) if len(sys.argv) > 3 else None)
     elif what == "sheep":
         build_sheep(src)
-    elif what == "props":
-        build_props(src)
+    elif what == "cells":
+        build_cells(src, sys.argv[3])
     else:
         sys.exit(__doc__)

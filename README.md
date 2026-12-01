@@ -1,21 +1,21 @@
 # Sheep Buddy
 
-A little Highland sheep farm on your Windows desktop. The farm is your wallpaper, and the flock, the dogs, the troughs, the hay racks and the farm sign live on it, under your open windows. Press Win+D to visit. Needs only Python 3, nothing to install.
+A little flock of sheep living on your Windows desktop. A painted meadow becomes your wallpaper and rams, ewes and lambs live on it, under your open windows. They graze, wander, lie down, shake themselves off, buck and butt; lambs frolic and trot after the ewes. Press Win+D to visit. Needs only Python 3, nothing to install.
 
-- **Run:** `pythonw sheep.py`. Only one farm runs at a time. Start with Windows: put a shortcut to `pythonw.exe "<path>\sheep.py"` in `shell:startup`.
-- **Shear:** a sparkle over a sheep means its fleece is ready. Click the **farm sign** and the ready sheep go to be sheared; dogs herd them there faster. Each fleece earns 10 coins.
-- **Feed and water:** click a trough or hay rack to refill it. Water is free, hay costs coins. Sheep that run out of food or water get sick, and sick sheep run away, unless a dog catches them.
-- **Grow the flock:** ewes have lambs while there's a ram, plenty of food and water, and room (up to 50 sheep). Lambs grow up in 12 hours.
-- **Shop:** right-click the sign, a trough or a rack. Buy ewes, rams and sheepdogs, bigger troughs and racks, a second of each, and train the dogs to refill everything themselves.
-- **Dogs** catch runaways, herd sheep to shearing, refill stock once trained, and round up strays.
-- **While you're away** (up to 8h), wool grows and lambs are born, but nobody gets sick or leaves.
-- **Your farm** is saved in `%APPDATA%\SheepBuddy\state.json`. Tune prices and rates at the top of `sheep.py`.
-- **Art:** hand-made art lives in `assets/`:
-  - `farm.png` is the wallpaper.
-  - `sheep/` holds every sheep frame (ewe, ram, lamb, black sheep; woolly and shorn; standing, walking, grazing, lying).
-  - `layout.json` says where the meadow starts and where the troughs, racks and sign stand.
-  - `source/` keeps the original pictures.
+- **Run:** `pythonw sheep.py`. Only one runs at a time. Start with Windows: put a shortcut to `pythonw.exe "<path>\sheep.py"` in `shell:startup`.
+- **Play:** click a sheep to say hello. Right-click a sheep and choose Quit; your own wallpaper comes back.
+- **Tune:** at the top of `sheep.py`:
+  - `FLOCK` is the size of the flock.
+  - `ROUTINES` is what each kind does and how often.
+  - `PASTURE_TOP` is where the meadow starts.
+  - `SPEED` and `STRIDE` set walking.
+- **Art** lives in `assets/`:
+  - `source/` holds the paintings: `meadow.jpg` and the sheep sheets named in `SHEETS` in `tools/prep_assets.py`.
+  - `farm.png` (the wallpaper) and `sheep/` (every frame) are built from them. Sheep have no eyes: the build paints out any it finds.
 
-  To rebuild after changing a picture: `python tools/prep_assets.py wallpaper assets/source/wallpaper.png`, `python tools/prep_assets.py sheep assets/source/sheep_sheet.png` and `python tools/prep_assets.py props assets/source/props.png`. This needs Pillow; the app itself doesn't. Dogs and the sign are still drawn in `art.py`.
-- **Black sheep:** about 1 lamb in 10 is born black (half of them, if the mother is black). Black fleeces sell for 20 coins.
+  To rebuild after changing a picture (needs Pillow, numpy and scipy; the app itself doesn't):
+  - `python tools/prep_assets.py wallpaper assets/source/meadow.jpg`
+  - `python tools/prep_assets.py sheep assets/source`
+
+  To pick different poses, run `python tools/prep_assets.py cells assets/source/<sheet>.jpg cells.png`. It numbers every sprite on that sheet as row,col; then edit `POSES` in `tools/prep_assets.py`. The app picks up whatever poses are built, and a new pose needs a routine in `sheep.py` that uses it.
 - **Tests:** `python -m unittest test_sheep`
