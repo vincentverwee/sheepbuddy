@@ -30,6 +30,7 @@ class Assets(unittest.TestCase):
                 self.assertTrue(hasattr(sheep.Sheep, routine), routine)
                 for pose in NEEDS[routine] | {"stand"}:
                     self.assertIn((kind, pose), counts, f"{kind} {routine} needs {pose}")
+            self.assertIn((kind, sheep.JUMP[kind]), counts, f"{kind} jumps when clicked")
         self.assertTrue(os.path.exists(sheep.WALLPAPER))
 
 

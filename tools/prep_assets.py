@@ -19,7 +19,7 @@ import zlib
 
 import numpy as np
 from scipy import ndimage
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, "assets")
@@ -41,6 +41,7 @@ POSES = {
     ("ewe", "graze"): [("a", 2, 4), ("a", 2, 7)],
     ("ewe", "shake"): [("a", 2, 5)],
     ("ewe", "scratch"): [("a", 2, 6)],
+    ("ewe", "jump"): [("a", 2, 2)],  # no jumping ewe on the sheets: her widest stride reads as a skip in the air
     ("lamb", "stand"): [("p", 4, 9)],
     ("lamb", "walk"): [("w", 2, c) for c in reversed(range(8))],  # painted in walking-backwards order
     ("lamb", "hop"): [("p", 4, 0), ("p", 4, 2)],
@@ -51,12 +52,21 @@ POSES = {
 REFS = {("p", "ram"): (0, 0), ("w", "ram"): (0, 0), ("a", "ram"): (0, 0), ("a", "ewe"): (2, 0),
         ("p", "lamb"): (4, 9), ("w", "lamb"): (2, 0)}
 HEIGHT = {"ram": 124, "ewe": 100, "lamb": 84}  # screen px, hooves to top of the head/horns
-FEATHER = 1.2  # screen px: how softly the outline fades out
+FEATHER = 0.8  # screen px: how softly the outline fades out
 GRASS_FADE = 0.16  # bottom fraction of a sheep that fades into the grass, as if standing in it...
+POSE_FADE = {"lie": 0.4}  # ...more for a sheep lying down, sunk into the grass
 GRASS_FLOOR = 0.4  # ...down to this much opacity at the hooves...
 GRASS = np.array([170, 159, 64], float)  # ...while taking on the meadow's colour (its median in the pasture band),
 # so where a sheep stands in front of another, its legs look hidden by grass rather than see-through
-AIRBORNE = {"hop", "buck"}  # feet off the ground: no fade
+AIRBORNE = {"hop", "buck", "jump"}  # feet off the ground: no fade
+# The look: every frame's wool colour is matched to LOOK_REF's, so all sheets read as one flock, then given punch.
+LOOK_REF = ("ram", "stand")
+CONTRAST = 1.12  # 1 = as painted
+SHARPEN = 70  # % unsharp mask: brings out the brush strokes
+RIM = 4  # screen px: the band inside the outline that fades into the grass...
+RIM_DARKEN = 0.18  # ...getting this much darker at the very edge...
+RIM_FADE = 0.3  # ...and this much more see-through
+WARMTH = 8  # colour levels of late-sun warmth added to the reference wool (red up, blue down), to sit in the meadow's light
 SOFT, HARD = 14, 46  # colour distance from paper: below SOFT is paper, above HARD is fully sprite
 SHADOW_BAND = 24  # sheet px above the lowest hoof where the painted shadow can be
 EYE = 17  # sheet px: lighter features up to this size inside a dark face are eyes
@@ -142,22 +152,60 @@ def cut(rgb, paper, box):
 
 
 def finish(sprite, scale):
-    """Scale, then feather the outline a little. Returns a PIL RGBA image cropped to the sprite."""
+    """Scale, then a smooth, softly faded outline. Returns a PIL RGBA image cropped to the sprite."""
     h, w = sprite.shape[:2]
     im = Image.fromarray(np.uint8(np.dstack([sprite[..., :3], sprite[..., 3] * 255]).round()))
     im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)  # premultiplies RGBA itself
-    px = np.asarray(im, float)
+    px = np.pad(np.asarray(im, float), ((4, 4), (4, 4), (0, 0)))
     a = px[..., 3] / 255
     a *= np.clip(ndimage.gaussian_filter(a, FEATHER), 0, 1)  # the inside stays solid, the rim fades
+    core = px[..., 3] > 240  # the old soft rim is paler than the sheep (paper left in it): edge pixels take colour
+    _, (iy, ix) = ndimage.distance_transform_edt(~core, return_indices=True)  # from just inside instead
+    px[..., :3] = px[iy, ix, :3]
     im = Image.fromarray(np.dstack([px[..., :3], a * 255]).round().astype(np.uint8))
     return im.crop(Image.fromarray((a > 0.02).astype(np.uint8) * 255).getbbox())
 
 
-def in_grass(im):
-    """Fade the bottom GRASS_FADE of the picture (hooves, lower legs) so the sheep seems to stand in the grass."""
+def wool_stats(im):
+    """Per-channel mean and spread of the wool (light, solid pixels): what makes two sheets look alike or not."""
+    px = np.asarray(im, float)
+    wool = (px[..., 3] > 128) & (px[..., :3] @ [0.299, 0.587, 0.114] > 110)
+    return px[wool][:, :3].mean(0), px[wool][:, :3].std(0) + 1e-6
+
+
+def match_wool(im, ref):
+    """Shift and scale each channel so this frame's wool matches the reference wool; face and legs follow along."""
+    px = np.asarray(im, float).copy()
+    mean, std = wool_stats(im)
+    gain = np.clip(ref[1] / std, 0.7, 1.4)
+    px[..., :3] = np.clip((px[..., :3] - mean) * gain + ref[0], 0, 255)
+    return Image.fromarray(px.round().astype(np.uint8))
+
+
+def punchy(im):
+    """A little contrast, the brush strokes inside the wool sharpened, and the rim faded into the grass."""
+    px = np.asarray(im, float).copy()
+    solid = px[..., 3] > 128
+    # Fill the see-through area with the nearest sheep colour first: sharpening against the black there is what
+    # put a bright white ring round the wool.
+    _, (iy, ix) = ndimage.distance_transform_edt(~solid, return_indices=True)
+    px[..., :3] = px[iy, ix, :3]
+    rgb = Image.fromarray(px[..., :3].round().astype(np.uint8))
+    px[..., :3] = np.asarray(rgb.filter(ImageFilter.UnsharpMask(radius=1.5, percent=SHARPEN, threshold=2)), float)
+    px[..., :3] = np.clip((px[..., :3] - 128) * CONTRAST + 128, 0, 255)
+    # The outer RIM px get a bit darker and more see-through, so the wool softens into the grass instead of ending
+    # on its brightest colour.
+    t = np.clip(1 - ndimage.distance_transform_edt(solid) / RIM, 0, 1)[..., None]
+    px[..., :3] *= 1 - RIM_DARKEN * t
+    px[..., 3:] *= 1 - RIM_FADE * t
+    return Image.fromarray(px.round().astype(np.uint8))
+
+
+def in_grass(im, fade=GRASS_FADE):
+    """Fade the bottom `fade` of the picture (hooves, lower legs) so the sheep seems to stand in the grass."""
     px = np.asarray(im, float).copy()
     h = px.shape[0]
-    t = np.clip((np.arange(h) - h * (1 - GRASS_FADE)) / (h * GRASS_FADE), 0, 1)  # 0 above the band, 1 at the hooves
+    t = np.clip((np.arange(h) - h * (1 - fade)) / (h * fade), 0, 1)  # 0 above the band, 1 at the hooves
     t = (t * t * (3 - 2 * t))[:, None, None]  # smoothstep: no visible line where the fade starts
     px[..., :3] += (GRASS - px[..., :3]) * t * 0.85
     px[..., 3:] *= 1 - t * (1 - GRASS_FLOOR)
@@ -215,12 +263,16 @@ def build_sheep(src_dir):
     os.makedirs(out_dir, exist_ok=True)
     for f in os.listdir(out_dir):
         os.remove(os.path.join(out_dir, f))
+    k, r, c = POSES[LOOK_REF][0]
+    ref = wool_stats(finish(sprite(k, r, c), scale[(k, LOOK_REF[0])]))
+    ref = (ref[0] + [WARMTH, WARMTH * 0.3, -WARMTH], ref[1])
     index, pixels = [], []
     for (kind, pose), cells in POSES.items():
         frames = [finish(sprite(k, r, c), scale[(k, kind)]) for k, r, c in cells]
         for i, im in enumerate(pad(frames)):
+            im = punchy(match_wool(im, ref))
             if pose not in AIRBORNE:
-                im = in_grass(im)
+                im = in_grass(im, POSE_FADE.get(pose, GRASS_FADE))
             for d, img in ((1, im), (-1, ImageOps.mirror(im))):
                 img.save(os.path.join(out_dir, f"{kind}_{pose}_{i}_{d}.png"))
                 px = np.asarray(img, float)

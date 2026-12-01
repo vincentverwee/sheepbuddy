@@ -23,21 +23,23 @@ ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 WALLPAPER = os.path.join(ASSETS, "farm.png")
 PACK = os.path.join(ASSETS, "sheep.dat")  # every frame, built by tools/prep_assets.py
 
-FLOCK = {"ram": 2, "ewe": 3, "lamb": 3}
+FLOCK = {"ram": 1, "ewe": 1, "lamb": 1}
 # Where sheep keep their feet: the open meadow in front of the trees and along the fence, as (x, y) fractions of
 # the screen (the wallpaper fills it), going round the outline.
-PASTURE = [(0.005, 0.664), (0.256, 0.664), (0.991, 0.660), (0.995, 0.709), (0.988, 0.798), (0.777, 0.804),
-           (0.516, 0.816), (0.256, 0.826), (0.057, 0.774), (0.0, 0.774), (0.0, 0.709)]
+# The tall foreground grass stalks in both bottom corners are left out: a sheep standing among them looks pasted on.
+PASTURE = [(0.19, 0.664), (0.991, 0.660), (0.993, 0.715), (0.865, 0.722), (0.865, 0.803), (0.777, 0.804),
+           (0.516, 0.816), (0.256, 0.826), (0.19, 0.82)]
 # Walking, in sheep heights so it still fits if the art is rebuilt bigger or smaller:
-SPEED = {"ram": 0.28, "ewe": 0.28, "lamb": 0.36}  # heights per second at a walk
+SPEED = {"ram": 0.24, "ewe": 0.24, "lamb": 0.30}  # heights per second at a walk
 STRIDE = {"ram": 0.12, "ewe": 0.22, "lamb": 0.12}  # heights walked per walk frame, so hooves don't slide
 # What each kind does when it's free, and how often (weights). Each routine is a Sheep method.
 ROUTINES = {
-    "ram": {"graze": 40, "stand": 12, "wander": 18, "lie": 6, "lookback": 5, "shake": 4, "buck": 3, "butt": 3,
-            "front": 4},
-    "ewe": {"graze": 45, "stand": 12, "wander": 20, "shake": 5, "scratch": 6},  # no front: the only one is mid-step
-    "lamb": {"stand": 14, "wander": 14, "lie": 16, "frolic": 18, "follow": 16, "front": 5},
+    "ram": {"graze": 45, "stand": 20, "wander": 10, "lie": 12, "lookback": 4, "shake": 2, "buck": 1, "butt": 1,
+            "front": 3},
+    "ewe": {"graze": 50, "stand": 22, "wander": 12, "shake": 3, "scratch": 4},  # no front: the only one is mid-step
+    "lamb": {"stand": 22, "wander": 10, "lie": 26, "frolic": 7, "follow": 15, "front": 4},
 }
+JUMP = {"ram": "buck", "ewe": "jump", "lamb": "hop"}  # the feet-off-the-ground pose a clicked sheep jumps with
 TICK_MS = 50
 
 
@@ -233,32 +235,32 @@ class Sheep:
         return self.farm.clamp(self.x + random.uniform(-dx, dx), self.y + random.uniform(-dy, dy))
 
     def stand(self):
-        self.steps.append(step("stand", random.uniform(2, 6)))
+        self.steps.append(step("stand", random.uniform(4, 10)))
 
     def graze(self):
         """Nibble in bouts, now and then lifting the head to chew, or shuffling a step to fresh grass."""
         for _ in range(random.randint(2, 4)):
-            self.steps.append(step("graze", random.uniform(3, 7), frame=random.randrange(self.count["graze"])))
+            self.steps.append(step("graze", random.uniform(5, 10), frame=random.randrange(self.count["graze"])))
             r = random.random()
             if r < 0.35:
-                self.steps.append(step("stand", random.uniform(1.5, 3)))
+                self.steps.append(step("stand", random.uniform(2.5, 5)))
             elif r < 0.6:
                 target = self.farm.clamp(self.x + self.dir * self.size * random.uniform(0.1, 0.25),
                                          self.y + random.uniform(-4, 4))
                 self.steps.append(step("walk", move=target, speed=self.pace(0.6)))
 
     def wander(self):
-        self.steps += [step("walk", move=self.near(2 * self.size, 0.5 * self.size), speed=self.pace(
-            random.uniform(0.8, 1.1))), step("stand", random.uniform(1, 2.5))]
+        self.steps += [step("walk", move=self.near(1.3 * self.size, 0.35 * self.size), speed=self.pace(
+            random.uniform(0.8, 1.0))), step("stand", random.uniform(2.5, 5))]
 
     def lie(self):
-        self.steps += [step("stand", 0.8), step("lie", random.uniform(25, 70)), step("stand", 1.2)]
+        self.steps += [step("stand", 1.5), step("lie", random.uniform(45, 120)), step("stand", 2)]
 
     def front(self):
-        self.steps += [step("front", random.uniform(2, 3.5)), step("stand", 1.2)]
+        self.steps += [step("front", random.uniform(2.5, 4.5)), step("stand", 2)]
 
     def lookback(self):
-        self.steps += [step("lookback", random.uniform(1.5, 3)), step("stand", 1.2)]
+        self.steps += [step("lookback", random.uniform(2, 3.5)), step("stand", 2)]
 
     def shake(self):
         self.steps += [step("shake", 1.0, shake=2), step("stand", 1.5)]
@@ -280,12 +282,12 @@ class Sheep:
     def frolic(self):
         """Lambs: a fit of hops this way and that."""
         x, y, d = self.x, self.y, self.dir
-        for i in range(random.randint(3, 6)):
+        for i in range(random.randint(2, 4)):
             if random.random() < 0.3:
                 d = -d
             x, y = self.farm.clamp(x + d * self.size * random.uniform(0.4, 0.65), y + random.uniform(-10, 10))
-            self.steps.append(step("hop", frame=i, move=(x, y), speed=self.size * 0.9,
-                                   hop=self.size * random.uniform(0.12, 0.22)))
+            self.steps.append(step("hop", frame=i, move=(x, y), speed=self.size * 0.7,
+                                   hop=self.size * random.uniform(0.08, 0.15)))
         self.steps.append(step("stand", 1.5))
 
     def follow(self):
@@ -295,14 +297,12 @@ class Sheep:
             return self.wander()
         mum = min(ewes, key=lambda s: math.hypot(s.x - self.x, s.y - self.y) + random.uniform(0, 300))
         target = self.farm.clamp(mum.x - mum.dir * mum.size * random.uniform(0.4, 0.7), mum.y + random.uniform(-6, 10))
-        self.steps += [step("walk", move=target, speed=self.pace(1.15)), step("stand", random.uniform(2, 5))]
+        self.steps += [step("walk", move=target, speed=self.pace(1.0)), step("stand", random.uniform(4, 8))]
 
     def poke(self):
-        """Clicked: a lamb skips, a grown sheep stops and looks at you."""
+        """Clicked: a startled little jump on the spot."""
         self.farm.bubble(self.x, self.y - self.size - 12, "Baa!", 1500)
-        self.steps = [step("hop", 0.6, hop=0.2 * self.size) if self.kind == "lamb" else
-                      step("front" if "front" in self.count else "stand", 2.5),
-                      step("stand", 1)]
+        self.steps = [step(JUMP[self.kind], 0.6, hop=0.2 * self.size), step("stand", 1.5)]
         self.now = None
 
     def step_to(self, tx, ty, dist):
