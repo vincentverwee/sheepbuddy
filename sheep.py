@@ -32,17 +32,21 @@ PASTURE = [(0.19, 0.664), (0.991, 0.660), (0.993, 0.715), (0.865, 0.722), (0.865
 # Walking, in sheep heights so it still fits if the art is rebuilt bigger or smaller:
 SPEED = {"ram": 0.24, "ewe": 0.24, "lamb": 0.30}  # heights per second at a walk
 STRIDE = {"ram": 0.12, "ewe": 0.22, "lamb": 0.12}  # heights walked per walk frame, so hooves don't slide
-# What each kind does when it's free, and how often (weights). Each routine is a Sheep method.
+# What each kind does when it's free, and how often (weights). Each routine is a Sheep method. Routines last very
+# different times (a lie is ~80 s, a wander ~9 s), so weights are tuned for time spent, by simulating the step queue:
+# ram ~ walk 34%, graze 34%, lie 15% (+15% standing between things); ewe ~ walk 38%, graze 31%, stand 29%.
 ROUTINES = {
-    "ram": {"graze": 45, "stand": 20, "wander": 10, "lie": 12, "lookback": 4, "shake": 2, "buck": 1, "butt": 1,
-            "front": 3},
-    "ewe": {"graze": 50, "stand": 22, "wander": 12, "shake": 3, "scratch": 4},  # no front: the only one is mid-step
+    "ram": {"graze": 20, "wander": 65, "lie": 3, "lookback": 2, "shake": 1, "buck": 1, "butt": 1, "front": 2},
+    "ewe": {"graze": 10, "stand": 14, "wander": 41, "shake": 2, "scratch": 3},  # no front: the only one is mid-step
     "lamb": {"stand": 22, "wander": 10, "lie": 26, "frolic": 7, "follow": 15, "front": 4},
 }
 JUMP = {"ram": "buck", "ewe": "jump", "lamb": "hop"}  # the feet-off-the-ground pose a clicked sheep jumps with
 TICK_MS = 50
-DEPTH = 0.08  # size change from the pasture's middle line to its back/front edge: smaller going back, bigger coming forward
+DEPTH = 0.42  # size change from the pasture's middle line to its back/front edge: smaller going back, bigger coming forward
 DEPTH_STEP = 0.02  # sizes are quantised so each frame is resampled at most once per step
+BOB = 0.015  # in sheep heights: a walking sheep's body rises a little mid-stride
+EASE = 0.4  # seconds a walk takes to get up to speed, and to slow to a stop
+LEGS = 0.6, 0.75  # fractions of a walk frame's height: blending in-betweens fades in from here to fully on (legs)
 
 
 def read_pack(path=PACK):
@@ -70,6 +74,22 @@ def resample(w, h, bgra, scale):
 
 
 assert resample(2, 2, bytes(range(16)), 2.0)[2][:8] == bytes([0, 1, 2, 3, 0, 1, 2, 3])
+
+
+def blend(a, b):
+    """The halfway picture between two same-size BGRA frames, legs only: the head and body stay as in `a`.
+    Averaging keeps premultiplied alpha valid."""
+    w, h, x = a
+    out, row = bytearray(x), w * 4
+    for r in range(h):
+        k = round(128 * min(1.0, max(0.0, (r / h - LEGS[0]) / (LEGS[1] - LEGS[0]))))  # 128 = halfway
+        if k:
+            out[r * row:(r + 1) * row] = bytes((p * (256 - k) + q * k) >> 8
+                                               for p, q in zip(x[r * row:(r + 1) * row], b[2][r * row:(r + 1) * row]))
+    return w, h, bytes(out)
+
+
+assert blend((1, 4, bytes([0, 10, 20, 255] * 4)), (1, 4, bytes([10, 20, 30, 255] * 4)))[2] ==     bytes([0, 10, 20, 255] * 3 + [5, 15, 25, 255])  # top rows untouched, bottom row halfway
 
 
 def inside(poly, x, y):
@@ -200,7 +220,11 @@ class Sheep:
         self.elapsed += dt
         if st["move"]:
             x, y = self.x, self.y
-            done = self.step_to(*st["move"], st["speed"] * dt)
+            speed = st["speed"]
+            if st["pose"] == "walk":  # ease into the walk and slow to a stop; legs follow, as frames track distance
+                left = math.hypot(st["move"][0] - x, st["move"][1] - y)
+                speed *= max(0.3, min(1.0, self.elapsed / EASE, left / (speed * EASE)))
+            done = self.step_to(*st["move"], speed * dt)
             self.travel += math.hypot(self.x - x, self.y - y)
         else:
             done = self.elapsed >= st["t"]
@@ -225,12 +249,15 @@ class Sheep:
         pose = st["pose"]
         n = self.count[pose]
         if pose == "walk":  # frames follow the ground covered, so hooves don't slide
-            frame = int(self.travel / (STRIDE[self.kind] * self.size)) % n
+            f = self.travel / (STRIDE[self.kind] * self.size)
+            frame = round(f * 2) / 2 % n  # x.5 = the blended in-between of frames x and x + 1
         elif st["fps"]:
             frame = int(self.elapsed * st["fps"]) % n
         else:
             frame = st["frame"] % n
         ox = oy = 0
+        if pose == "walk":
+            oy = -BOB * self.size * abs(math.sin(2 * math.pi * f / n))  # two steps, so two rises, per cycle
         if st["hop"]:
             k = min(1.0, self.elapsed / (self.span if st["move"] else st["t"] or 1))
             oy = -st["hop"] * math.sin(math.pi * k)
@@ -272,8 +299,8 @@ class Sheep:
                 self.steps.append(step("walk", move=target, speed=self.pace(0.6)))
 
     def wander(self):
-        self.steps += [step("walk", move=self.near(1.3 * self.size, 0.35 * self.size), speed=self.pace(
-            random.uniform(0.8, 1.0))), step("stand", random.uniform(2.5, 5))]
+        self.steps += [step("walk", move=self.near(3 * self.size, 0.5 * self.size), speed=self.pace(
+            random.uniform(0.8, 1.0))), step("stand", random.uniform(1, 2.5))]
 
     def lie(self):
         self.steps += [step("stand", 1.5), step("lie", random.uniform(45, 120)), step("stand", 2)]
@@ -417,6 +444,11 @@ class Farm:
     def frame(self, key, y):
         """The frame for a sheep with its feet at y, sized by depth (built once per size step)."""
         level = round(DEPTH * max(-1.0, min(1.0, (y - self.ref_y) / self.half_depth)) / DEPTH_STEP)
+        if key not in self.raw:  # (kind, pose, i + 0.5, dir): halfway between frames i and i + 1, built on first use
+            kind, pose, i, d = key
+            n = self.counts[(kind, pose)]
+            self.raw[key] = blend(self.raw[(kind, pose, int(i), d)], self.raw[(kind, pose, (int(i) + 1) % n, d)])
+            self.frames[key] = Frame(*self.raw[key])
         if not level:
             return self.frames[key]
         if (key, level) not in self.scaled:
